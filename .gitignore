@@ -1,0 +1,6 @@
+# JetBrains IDE 本地配置
+.idea/
+*.iml
+
+# macOS 系统隐藏文件（顺手一起忽略）
+.DS_Store
