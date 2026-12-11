@@ -157,3 +157,19 @@ channels:
 	}
 	t.Fatalf("timed out waiting for hot reload; reloads=%d latestKey=%v", reloads.Load(), latestKey.Load())
 }
+
+func TestDeployConfigExampleValid(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test-example")
+	t.Setenv("OPENAI_API_KEY", "sk-proj-test-example")
+	t.Setenv("DEEPSEEK_API_KEY", "sk-ds-test-example")
+	t.Setenv("ALIYUN_API_KEY", "sk-aliyun-test-example")
+	t.Setenv("GEMINI_API_KEY", "AIzaSy-test-example")
+
+	cfg, err := LoadFile(filepath.Join("..", "..", "deploy", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("deploy/config.example.yaml failed validation: %v", err)
+	}
+	if len(cfg.AccessKeys) == 0 || len(cfg.Channels) < 5 {
+		t.Fatalf("unexpected example config counts: keys=%d channels=%d", len(cfg.AccessKeys), len(cfg.Channels))
+	}
+}

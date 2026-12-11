@@ -1,0 +1,134 @@
+# 复制到 deploy/data/config.yaml 后按需修改（支持保存自动热重载）
+# 成员 Access Key 必须严格符合 sk-ns-<random>_<crc32> 格式，使用以下命令生成：
+#   nosignal-token-port keygen
+
+server:
+  data_listen: "0.0.0.0:8080"               # 容器内监听，宿主机 docker-compose 仅映射 127.0.0.1:8080
+  admin_listen: "0.0.0.0:8081"              # 容器内监听，宿主机 docker-compose 仅映射 127.0.0.1:8081
+  admin_token_env: "NOSIGNAL_ADMIN_TOKEN"
+  master_key_env: "NOSIGNAL_MASTER_KEY"
+  db_path: "/app/data/nosignal-token-port.db"
+  timezone: "Asia/Shanghai"                 # 按自然日统计汇总时区
+  log_level: "info"
+  log_format: "json"
+
+security:
+  max_request_body_mb: 32
+  allow_private_upstreams: false            # 默认严格拦截回环/RFC1918/169.254.169.254 SSRF
+  allowed_private_cidrs: []                 # 如需接入内网自建模型可在此添加 CIDR
+  auth_fail_ban_threshold: 10
+  auth_fail_ban_seconds: 60
+
+timeouts:
+  read_header_sec: 10
+  idle_conn_sec: 60
+  upstream_dial_sec: 10
+  upstream_response_header_sec: 60          # 仅首包响应头限时，流式传输无总超时上限
+  stream_idle_chunk_sec: 120                # 流式单帧空闲超时
+  downstream_write_sec: 30
+
+resilience:
+  channel_breaker_threshold: 5
+  channel_breaker_open_sec: 30
+  default_cooldown_sec: 60
+  max_failover_attempts: 5
+
+access_keys:
+  # 示例合规密钥（请务必在生产前通过 nosignal-token-port keygen 重新生成）
+  - id: "key-alice-dev"
+    name: "alice-dev"
+    owner: "alice"
+    key: "sk-ns-l9fsg0dl4lo5kzdlbeyvlqy3_33622a00"
+    allowed_models: []                      # 留空=全部放行；支持通配如 ["claude-*", "deepseek-*"]
+    max_concurrency: 10
+    enabled: true
+
+channels:
+  # ── Anthropic 协议族 ──────────────────────────────────────
+  - id: "ch-anthropic-official"
+    name: "anthropic-official"
+    dialect: "anthropic"
+    base_url: "https://api.anthropic.com"
+    priority: 1
+    enabled: true
+    models: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
+    credentials:
+      - id: "cred-ant-1"
+        name: "claude-primary"
+        priority: 1
+        api_key: "${ANTHROPIC_API_KEY}"
+        max_concurrency: 10
+
+  - id: "ch-deepseek-anthropic"
+    name: "deepseek-anthropic-compat"
+    dialect: "anthropic"                    # DeepSeek 官方 Anthropic 兼容端点，主渠道耗尽时接力
+    base_url: "https://api.deepseek.com/anthropic"
+    priority: 2
+    enabled: true
+    model_mapping:
+      "claude-sonnet-4-6": "deepseek-chat"
+    credentials:
+      - id: "cred-ds-ant-1"
+        name: "ds-ant-backup"
+        priority: 1
+        api_key: "${DEEPSEEK_API_KEY}"
+        max_concurrency: 10
+
+  # ── OpenAI 协议族（示例：多厂商同名逻辑模型去重 + 严格顺次接力）──
+  - id: "ch-deepseek-official"
+    name: "deepseek-official"
+    dialect: "openai"
+    base_url: "https://api.deepseek.com"
+    priority: 1
+    enabled: true
+    models: ["deepseek-chat", "deepseek-reasoner"]
+    credentials:
+      - id: "cred-ds-oai-1"
+        name: "ds-primary"
+        priority: 1
+        api_key: "${DEEPSEEK_API_KEY}"
+        max_concurrency: 10
+
+  - id: "ch-aliyun-bailian"
+    name: "aliyun-bailian"
+    dialect: "openai"
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode"
+    priority: 2
+    enabled: true
+    model_mapping:
+      "deepseek-chat": "deepseek-v3"        # 对外统一展示 1 条 deepseek-chat，调用时自动改写为 deepseek-v3
+    credentials:
+      - id: "cred-aliyun-1"
+        name: "aliyun-backup"
+        priority: 1
+        api_key: "${ALIYUN_API_KEY}"
+        max_concurrency: 10
+
+  - id: "ch-openai-official"
+    name: "openai-official"
+    dialect: "openai"
+    base_url: "https://api.openai.com"
+    priority: 3
+    enabled: true
+    models: ["gpt-5", "gpt-4o", "o3"]
+    credentials:
+      - id: "cred-oai-1"
+        name: "oai-primary"
+        priority: 1
+        api_key: "${OPENAI_API_KEY}"
+        max_concurrency: 10
+
+  # ── Google Gemini 协议族 ──────────────────────────────────
+  - id: "ch-gemini-official"
+    name: "gemini-official"
+    dialect: "gemini"
+    base_url: "https://generativelanguage.googleapis.com"
+    priority: 1
+    enabled: true
+    models: ["gemini-2.5-pro", "gemini-2.5-flash"]
+    credentials:
+      - id: "cred-gem-1"
+        name: "gemini-primary"
+        priority: 1
+        api_key: "${GEMINI_API_KEY}"
+        max_concurrency: 10

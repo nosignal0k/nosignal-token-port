@@ -1,0 +1,20 @@
+services:
+  nosignal-token-port:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: nosignal-token-port:mvp
+    container_name: nosignal-token-port
+    restart: unless-stopped
+    ports:
+      # 严格仅绑定本机回环地址，绝不直接暴露公网：
+      # - 8080 数据面由 tailscale serve 在 Tailnet 私有网内通过 HTTPS 443 暴露
+      # - 8081 管理面仅通过 SSH 隧道 (ssh -L 8081:127.0.0.1:8081) 或管理员 ACL 访问
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/app/data
