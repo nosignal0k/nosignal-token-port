@@ -1,0 +1,262 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	_ "time/tzdata"
+
+	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
+	"github.com/nosignal0k/nosignal-token-port/internal/admin"
+	"github.com/nosignal0k/nosignal-token-port/internal/config"
+	"github.com/nosignal0k/nosignal-token-port/internal/core"
+	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
+	"github.com/nosignal0k/nosignal-token-port/internal/security"
+	"github.com/nosignal0k/nosignal-token-port/internal/store"
+)
+
+// Version is overridden at build time via -ldflags "-X main.Version=...".
+var Version = "0.1.0-mvp"
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "keygen":
+			runKeygen()
+			return
+		case "version", "--version", "-v":
+			fmt.Printf("nosignal-token-port %s\n", Version)
+			return
+		case "serve":
+			args = args[1:]
+		case "help", "--help", "-h":
+			printUsage()
+			return
+		}
+	}
+
+	if err := runServe(args); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Println("Usage:")
+	fmt.Println("  nosignal-token-port serve --config ./data/config.yaml   Start data (:8080) and admin (:8081) servers")
+	fmt.Println("  nosignal-token-port keygen                              Generate a compliant sk-ns-<random>_<crc32> Access Key")
+	fmt.Println("  nosignal-token-port version                             Print version")
+}
+
+func runKeygen() {
+	key, err := security.GenerateAccessKey()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(key)
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("config", "./data/config.yaml", "path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.LoadFile(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := newLogger(cfg.Server.LogLevel, cfg.Server.LogFormat)
+	slog.SetDefault(logger)
+
+	masterKeys, err := cfg.ResolveMasterKeys()
+	if err != nil {
+		return err
+	}
+	adminToken, err := cfg.ResolveAdminToken()
+	if err != nil {
+		return err
+	}
+
+	st, err := store.OpenSQLite(cfg.Server.DBPath)
+	if err != nil {
+		return fmt.Errorf("open sqlite store: %w", err)
+	}
+	defer func() {
+		if cerr := st.Close(); cerr != nil {
+			logger.Error("close sqlite store failed", "err", cerr)
+		}
+	}()
+
+	if _, err := st.SyncConfig(context.Background(), cfg, masterKeys); err != nil {
+		return fmt.Errorf("initial config sync to sqlite: %w", err)
+	}
+
+	reg := core.NewRegistry()
+	sqliteSink := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
+
+	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
+
+	snaps := core.NewSnapshotManager()
+	if _, err := snaps.BuildAndStore(cfg, masterKeys); err != nil {
+		return fmt.Errorf("build initial runtime snapshot: %w", err)
+	}
+
+	tracker := resilience.NewTracker(resilience.Config{
+		ChannelBreakerThreshold: cfg.Resilience.ChannelBreakerThreshold,
+		ChannelBreakerOpen:      time.Duration(cfg.Resilience.ChannelBreakerOpenSec) * time.Second,
+		DefaultCooldown:         time.Duration(cfg.Resilience.DefaultCooldownSec) * time.Second,
+	})
+	credGuard := resilience.NewConcurrencyGuard()
+	keyGuard := resilience.NewConcurrencyGuard()
+	authLimiter := security.NewAuthFailLimiter(
+		cfg.Security.AuthFailBanThreshold,
+		time.Duration(cfg.Security.AuthFailBanSeconds)*time.Second,
+	)
+
+	var reloadMu sync.Mutex
+	applyReload := func(ctx context.Context, newCfg *config.Config) (int64, error) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+
+		newMK, err := newCfg.ResolveMasterKeys()
+		if err != nil {
+			return 0, err
+		}
+		rotatedCreds, err := st.SyncConfig(ctx, newCfg, newMK)
+		if err != nil {
+			return 0, fmt.Errorf("sync reloaded config to sqlite: %w", err)
+		}
+		snap, err := snaps.BuildAndStore(newCfg, newMK)
+		if err != nil {
+			return 0, fmt.Errorf("build reloaded snapshot: %w", err)
+		}
+		tracker.UpdateConfig(resilience.Config{
+			ChannelBreakerThreshold: newCfg.Resilience.ChannelBreakerThreshold,
+			ChannelBreakerOpen:      time.Duration(newCfg.Resilience.ChannelBreakerOpenSec) * time.Second,
+			DefaultCooldown:         time.Duration(newCfg.Resilience.DefaultCooldownSec) * time.Second,
+		})
+		for _, credID := range rotatedCreds {
+			tracker.ResetCredential(credID)
+			logger.Info("credential API key rotated; cleared quarantine/cooldown state", "credential_id", credID)
+		}
+		sqliteSink.SetLocation(newCfg.Location)
+		return snap.Version, nil
+	}
+
+	pipeline := core.NewPipeline(core.PipelineDeps{
+		Registry:    reg,
+		Snapshots:   snaps,
+		Tracker:     tracker,
+		CredGuard:   credGuard,
+		KeyGuard:    keyGuard,
+		AuthLimiter: authLimiter,
+		Bus:         bus,
+		Store:       st,
+		Logger:      logger,
+	})
+
+	startedAt := time.Now().UTC()
+	dataSrv := core.NewDataServer(cfg, pipeline)
+	adminSrv := admin.NewServer(admin.ServerDeps{
+		ListenAddr: cfg.Server.AdminListen,
+		AdminToken: adminToken,
+		Version:    Version,
+		StartedAt:  startedAt,
+		Snapshots:  snaps,
+		Tracker:    tracker,
+		CredGuard:  credGuard,
+		KeyGuard:   keyGuard,
+		Store:      st,
+		OnReload: func(ctx context.Context) (int64, error) {
+			newCfg, err := config.LoadFile(*cfgPath)
+			if err != nil {
+				return 0, err
+			}
+			return applyReload(ctx, newCfg)
+		},
+	})
+
+	watcher, err := config.NewWatcher(*cfgPath, func(newCfg *config.Config) error {
+		_, err := applyReload(context.Background(), newCfg)
+		return err
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("create config watcher: %w", err)
+	}
+
+	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	watcher.Start(rootCtx)
+
+	errCh := make(chan error, 2)
+	go func() {
+		logger.Info("starting data plane server", "listen", cfg.Server.DataListen, "version", Version)
+		if err := dataSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("data server: %w", err)
+		}
+	}()
+	go func() {
+		logger.Info("starting admin plane server", "listen", cfg.Server.AdminListen)
+		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("admin server: %w", err)
+		}
+	}()
+
+	var runErr error
+	select {
+	case <-rootCtx.Done():
+		logger.Info("shutdown signal received; draining connections and flushing accounting bus")
+	case err := <-errCh:
+		runErr = err
+		logger.Error("server exited unexpectedly", "err", err)
+	}
+
+	// Graceful shutdown: stop watcher -> stop HTTP servers -> flush accounting bus -> close store (deferred).
+	_ = watcher.Close()
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := dataSrv.Shutdown(shutCtx); err != nil {
+		logger.Error("data server shutdown error", "err", err)
+	}
+	if err := adminSrv.Shutdown(shutCtx); err != nil {
+		logger.Error("admin server shutdown error", "err", err)
+	}
+	if err := bus.Close(shutCtx); err != nil {
+		logger.Error("accounting bus flush error", "err", err)
+	}
+	return runErr
+}
+
+func newLogger(levelStr, formatStr string) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	if strings.EqualFold(strings.TrimSpace(formatStr), "text") {
+		return slog.New(slog.NewTextHandler(os.Stdout, opts))
+	}
+	return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+}

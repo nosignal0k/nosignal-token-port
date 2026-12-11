@@ -6,7 +6,7 @@
 .DS_Store
 
 # Go 构建产物与测试覆盖率
-nosignal-token-port
+/nosignal-token-port
 bin/
 dist/
 *.exe
