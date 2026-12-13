@@ -1,0 +1,1 @@
+# Keep directory tracked so //go:embed all:dist compiles cleanly on fresh clones before pnpm build.

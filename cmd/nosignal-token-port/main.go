@@ -17,6 +17,7 @@ import (
 
 	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
 	"github.com/nosignal0k/nosignal-token-port/internal/admin"
+	"github.com/nosignal0k/nosignal-token-port/internal/admin/webui"
 	"github.com/nosignal0k/nosignal-token-port/internal/config"
 	"github.com/nosignal0k/nosignal-token-port/internal/core"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
@@ -186,6 +187,7 @@ func runServe(args []string) error {
 		Budget:     budget,
 		DebugTap:   ext.DebugTap,
 		Store:      st,
+		UIHandler:  webui.NewHandler(),
 		OnReload: func(ctx context.Context) (int64, error) {
 			newCfg, err := config.LoadFile(*cfgPath)
 			if err != nil {

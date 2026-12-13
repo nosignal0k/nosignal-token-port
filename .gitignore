@@ -8,7 +8,7 @@
 # Go 构建产物与测试覆盖率
 /nosignal-token-port
 bin/
-dist/
+/dist/
 *.exe
 *.out
 *.test
@@ -33,3 +33,9 @@ config.local.yaml
 logs/
 .gocache/
 tmp/
+
+# Web 前端依赖与构建产物（保留 .gitkeep 供 //go:embed 编译）
+web/node_modules/
+web/dist/
+internal/admin/webui/dist/*
+!internal/admin/webui/dist/.gitkeep
