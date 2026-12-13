@@ -1,6 +1,10 @@
-# 复制到 deploy/data/config.yaml 后按需修改（支持保存自动热重载）
-# 成员 Access Key 必须严格符合 sk-ns-<random>_<crc32> 格式，使用以下命令生成：
-#   nosignal-token-port keygen
+# 复制到 deploy/data/config.yaml 后按需修改
+# Phase 2 说明：
+#   - 静态系统参数（端口、时区、安全护栏、超时、容灾阈值）由本文件维护并支持保存热重载；
+#   - 业务动态配置（渠道、凭据、成员密钥、5 维模型单价、全局预算总闸）统一以 SQLite 为唯一主源，
+#     通过 :8081 内嵌 Web 控制台维护；下方 access_keys / channels 仅在首次空库冷启动时导入一次。
+#   - 成员 Access Key 必须严格符合 sk-ns-<random>_<crc32> 格式，可在 Web 控制台一键签发或运行：
+#     nosignal-token-port keygen
 
 server:
   data_listen: "0.0.0.0:8080"               # 容器内监听，宿主机 docker-compose 仅映射 127.0.0.1:8080
@@ -8,9 +12,11 @@ server:
   admin_token_env: "NOSIGNAL_ADMIN_TOKEN"
   master_key_env: "NOSIGNAL_MASTER_KEY"
   db_path: "/app/data/nosignal-token-port.db"
-  timezone: "Asia/Shanghai"                 # 按自然日统计汇总时区
+  timezone: "Asia/Shanghai"                 # 按自然日统计汇总与预算翻转时区
   log_level: "info"
   log_format: "json"
+  global_daily_budget_usd: 100.0            # 全局单日消费熔断总闸（0 表示不限，后续可在控制台调整）
+  public_base_url: "https://nosignal-token-port.tailnet.ts.net" # 控制台客户端一键复制展示域名
 
 security:
   max_request_body_mb: 32
@@ -34,13 +40,16 @@ resilience:
   max_failover_attempts: 5
 
 access_keys:
-  # 示例合规密钥（请务必在生产前通过 nosignal-token-port keygen 重新生成）
+  # 仅在首次空库冷启动时导入一次（非空库不会覆盖 SQLite）；也可留空，启动后直接在控制台签发
   - id: "key-alice-dev"
     name: "alice-dev"
     owner: "alice"
     key: "sk-ns-l9fsg0dl4lo5kzdlbeyvlqy3_33622a00"
     allowed_models: []                      # 留空=全部放行；支持通配如 ["claude-*", "deepseek-*"]
     max_concurrency: 10
+    daily_budget_usd: 20.0                  # 单 Key 日预算（0=不限）
+    monthly_budget_usd: 300.0               # 单 Key 月预算（0=不限）
+    budget_action: "warn_only"              # warn_only | block
     enabled: true
 
 channels:

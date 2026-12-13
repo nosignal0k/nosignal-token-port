@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: nosignal-token-port:mvp
+    image: nosignal-token-port:phase2
     container_name: nosignal-token-port
     restart: unless-stopped
     ports:

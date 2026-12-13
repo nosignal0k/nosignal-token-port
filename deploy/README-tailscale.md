@@ -55,14 +55,17 @@ tailscale serve --bg --https=443 http://127.0.0.1:8080
 
 > **安全红线**：必须使用 **`tailscale serve`**（仅限 Tailnet 内部可见），**严禁使用 `tailscale funnel`**（`funnel` 会向全球公网公开端口）。
 
-### 管理面 `:8081` 隔离运维访问
+### 管理面 `:8081` 隔离运维访问（内嵌 Web 控制台 + API）
 
-管理面默认不执行 `tailscale serve`。管理员需查看状态、查询用量或手动重载/重置隔离凭据时，通过 SSH 本地隧道接入：
+管理面默认不执行 `tailscale serve`。管理员通过 SSH 本地隧道接入后，可直接在浏览器打开内嵌的 React 19 管理控制台（输入 `NOSIGNAL_ADMIN_TOKEN` 登录后签发 `HttpOnly` Cookie），也可继续使用 `Authorization: Bearer` 调接口：
 
 ```bash
 ssh -L 8081:127.0.0.1:8081 root@nosignal-token-port
 
-# 另一终端访问管理面只读/运维 API
+# 浏览器直接访问内嵌管理控制台：
+#   http://127.0.0.1:8081
+
+# 或在终端继续使用 Bearer Token 调管理面 API：
 curl -s http://127.0.0.1:8081/healthz
 curl -s -H "Authorization: Bearer ${NOSIGNAL_ADMIN_TOKEN}" http://127.0.0.1:8081/admin/v1/status
 curl -s -H "Authorization: Bearer ${NOSIGNAL_ADMIN_TOKEN}" http://127.0.0.1:8081/admin/v1/usage/summary
