@@ -15,6 +15,7 @@ import (
 	"github.com/nosignal0k/nosignal-token-port/dialects/anthropic"
 	"github.com/nosignal0k/nosignal-token-port/dialects/gemini"
 	"github.com/nosignal0k/nosignal-token-port/dialects/openai"
+	"github.com/nosignal0k/nosignal-token-port/extensions/debugtap"
 	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
 	"github.com/nosignal0k/nosignal-token-port/internal/config"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
@@ -704,5 +705,118 @@ channels:
 	}
 	if pricedCount != 3 || unpricedCount != 1 {
 		t.Fatalf("expected 3 priced ($11.25) and 1 unpriced ($0), got priced=%d unpriced=%d logs=%+v", pricedCount, unpricedCount, logs)
+	}
+}
+
+func TestPipelineDebugTapCapturesFailoverTraceAndErrors(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "bad-param") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid param"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded"}}`))
+	}))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok-tap","choices":[{"message":{"content":"hello from backup"}}],"usage":{"prompt_tokens":4,"completion_tokens":3}}`))
+	}))
+	defer backup.Close()
+
+	gwKey, _ := security.GenerateAccessKey()
+	yamlCfg := fmt.Sprintf(`
+security:
+  allow_private_upstreams: true
+access_keys:
+  - id: "key-tap"
+    name: "tap-user"
+    key: %q
+channels:
+  - id: "ch-tap-1"
+    name: "tap-primary"
+    dialect: "openai"
+    base_url: %q
+    priority: 1
+    models: ["deepseek-chat"]
+    credentials:
+      - id: "cred-tap-1"
+        name: "c1"
+        api_key: "sk-tap-p1"
+  - id: "ch-tap-2"
+    name: "tap-backup"
+    dialect: "openai"
+    base_url: %q
+    priority: 2
+    model_mapping:
+      "deepseek-chat": "deepseek-v3"
+    credentials:
+      - id: "cred-tap-2"
+        name: "c2"
+        api_key: "sk-tap-p2"
+`, gwKey, primary.URL, backup.URL)
+
+	pipe, _, _, _, reg := setupTestGateway(t, yamlCfg)
+	tap := debugtap.New(debugtap.DefaultCapacity)
+	reg.RegisterMiddleware(tap)
+
+	gw := httptest.NewServer(pipe)
+	defer gw.Close()
+
+	send := func(payload string) int {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+gwKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Disabled by default -> 0 entries captured.
+	if code := send(`{"model":"deepseek-chat","messages":[{"role":"user","content":"bad-param"}]}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", code)
+	}
+	if len(tap.Entries()) != 0 {
+		t.Fatalf("expected 0 captured entries while disabled, got %d", len(tap.Entries()))
+	}
+
+	// Enable tap -> captures both 400 passthrough and 429->backup failover!
+	tap.Configure(true, "key-tap", 30)
+	if code := send(`{"model":"deepseek-chat","messages":[{"role":"user","content":"bad-param"}]}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", code)
+	}
+	if code := send(`{"model":"deepseek-chat","messages":[{"role":"user","content":"trigger failover"}]}`); code != http.StatusOK {
+		t.Fatalf("expected 200 after failover, got %d", code)
+	}
+
+	entries := tap.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 captured entries, got %d", len(entries))
+	}
+	// Newest entry is the 429->200 failover with 2 trace steps and redacted auth header.
+	failoverEntry := entries[0]
+	if failoverEntry.HTTPStatus != 200 || len(failoverEntry.FailoverTrace) != 2 {
+		t.Fatalf("expected 200 with 2 failover trace steps, got status=%d trace=%+v", failoverEntry.HTTPStatus, failoverEntry.FailoverTrace)
+	}
+	if failoverEntry.FailoverTrace[0].StatusCode != 429 || failoverEntry.FailoverTrace[1].TargetModel != "deepseek-v3" {
+		t.Fatalf("unexpected failover trace: %+v", failoverEntry.FailoverTrace)
+	}
+	if strings.Contains(failoverEntry.HeadersRedacted, gwKey) {
+		t.Fatalf("raw gateway key leaked in captured headers: %s", failoverEntry.HeadersRedacted)
+	}
+	if !strings.Contains(failoverEntry.ResponsePreview, "hello from backup") {
+		t.Fatalf("expected response preview captured, got %q", failoverEntry.ResponsePreview)
+	}
+	// Older entry is the 400 error passthrough.
+	if entries[1].HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected 400 entry captured, got %+v", entries[1])
 	}
 }

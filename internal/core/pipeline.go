@@ -21,7 +21,10 @@ import (
 	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 )
 
-const maxUpstreamErrorBody = 64 * 1024
+const (
+	maxUpstreamErrorBody = 64 * 1024
+	debugPreviewCap      = 16 * 1024 + 1
+)
 
 // Pipeline is the high-performance microkernel HTTP/SSE data-plane handler.
 type Pipeline struct {
@@ -216,6 +219,8 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 8. Middleware BeforeForward hooks.
 	rc := &spi.RequestContext{
 		RequestID:      reqID,
+		Method:         r.Method,
+		Path:           r.URL.Path,
 		AccessKeyID:    ak.ID,
 		AccessKeyName:  ak.Name,
 		OwnerLabel:     ak.Owner,
@@ -231,6 +236,29 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ct, body := dialect.FormatGatewayError(http.StatusForbidden, "middleware_rejected", security.RedactSecrets(err.Error()))
 			writeRawError(w, http.StatusForbidden, ct, body)
 			return
+		}
+	}
+	if rc.CaptureDebug && len(reqBody) > 0 {
+		n := len(reqBody)
+		if n > debugPreviewCap {
+			n = debugPreviewCap
+		}
+		rc.RequestBodyPreview = append([]byte(nil), reqBody[:n]...)
+	}
+	notifyComplete := func(status int, respPreview []byte, rec *spi.UsageRecord) {
+		if len(middlewares) == 0 {
+			return
+		}
+		rc.HTTPStatus = status
+		if rc.CaptureDebug && len(respPreview) > 0 {
+			n := len(respPreview)
+			if n > debugPreviewCap {
+				n = debugPreviewCap
+			}
+			rc.ResponsePreview = append([]byte(nil), respPreview[:n]...)
+		}
+		for _, mw := range middlewares {
+			mw.AfterComplete(r.Context(), rc, rec)
 		}
 	}
 
@@ -249,6 +277,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) == 0 {
 		ct, body := dialect.FormatGatewayError(http.StatusServiceUnavailable, "no_available_channel", fmt.Sprintf("no enabled upstream channel supports model %q for dialect %q", logicalModel, dialect.Name()))
 		writeRawError(w, http.StatusServiceUnavailable, ct, body)
+		notifyComplete(http.StatusServiceUnavailable, body, nil)
 		return
 	}
 
@@ -279,6 +308,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if translator == nil || !translator.CanTranslate(dialect.Name(), cand.Dialect) {
 				ct, body := dialect.FormatGatewayError(http.StatusNotImplemented, "protocol_mismatch", spi.ErrProtocolMismatch.Error())
 				writeRawError(w, http.StatusNotImplemented, ct, body)
+				notifyComplete(http.StatusNotImplemented, body, nil)
 				return
 			}
 		}
@@ -333,6 +363,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rc.ChannelID = cand.ChannelID
 		rc.CredentialID = cand.CredentialID
 		rc.ModelActual = cand.TargetModel
+		attemptStart := time.Now()
 
 		resp, err := snap.UpstreamClient(cand.Secret.ProxyURL).Do(upReq)
 		if err != nil {
@@ -342,6 +373,17 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			redactedErr := security.RedactSecrets(err.Error())
+			if rc.CaptureDebug {
+				rc.FailoverTrace = append(rc.FailoverTrace, spi.FailoverAttempt{
+					ChannelName:    cand.ChannelName,
+					CredentialName: cand.CredentialName,
+					TargetModel:    cand.TargetModel,
+					StatusCode:     http.StatusBadGateway,
+					Action:         string(spi.ErrChannelFailure),
+					Reason:         redactedErr,
+					DurationMs:     time.Since(attemptStart).Milliseconds(),
+				})
+			}
 			p.tracker.RecordChannelFailure(cand.ChannelID, isProbe, redactedErr)
 			p.logger.Warn("upstream transport failed; failing over", "request_id", reqID, "channel", cand.ChannelName, "cred", cand.CredentialName, "err", redactedErr)
 			lastStatus = http.StatusBadGateway
@@ -359,6 +401,17 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if respCT == "" {
 				respCT = "application/json"
 			}
+			if rc.CaptureDebug {
+				rc.FailoverTrace = append(rc.FailoverTrace, spi.FailoverAttempt{
+					ChannelName:    cand.ChannelName,
+					CredentialName: cand.CredentialName,
+					TargetModel:    cand.TargetModel,
+					StatusCode:     resp.StatusCode,
+					Action:         string(classified.Action),
+					Reason:         classified.Reason,
+					DurationMs:     time.Since(attemptStart).Milliseconds(),
+				})
+			}
 
 			switch classified.Action {
 			case spi.ErrClientPassThrough:
@@ -370,6 +423,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", respCT)
 				w.WriteHeader(resp.StatusCode)
 				_, _ = w.Write(redactedBody)
+				notifyComplete(resp.StatusCode, redactedBody, nil)
 				return
 
 			case spi.ErrModelLockout:
@@ -420,12 +474,29 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		tap := dialect.NewStreamTap(isStream, match.Endpoint, upBody)
+		var previewTap *previewStreamTap
+		activeTap := tap
+		if rc.CaptureDebug {
+			previewTap = &previewStreamTap{inner: tap, cap: debugPreviewCap}
+			activeTap = previewTap
+		}
 		base.CopyFilteredHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 
-		copyRes := base.StreamCopy(r.Context(), w, resp.Body, tap, streamIdleTimeout, downstreamWriteTimeout, isStream, startedAt)
+		copyRes := base.StreamCopy(r.Context(), w, resp.Body, activeTap, streamIdleTimeout, downstreamWriteTimeout, isStream, startedAt)
 		_ = resp.Body.Close()
 		releaseCred()
+
+		if rc.CaptureDebug {
+			rc.FailoverTrace = append(rc.FailoverTrace, spi.FailoverAttempt{
+				ChannelName:    cand.ChannelName,
+				CredentialName: cand.CredentialName,
+				TargetModel:    cand.TargetModel,
+				StatusCode:     resp.StatusCode,
+				Action:         "success",
+				DurationMs:     time.Since(attemptStart).Milliseconds(),
+			})
+		}
 
 		usage, respID, hasUsage := tap.Result()
 		if respID != "" {
@@ -474,18 +545,58 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		for _, mw := range middlewares {
-			mw.AfterComplete(r.Context(), rc, rec)
+		var respPreview []byte
+		if previewTap != nil {
+			respPreview = previewTap.buf
 		}
+		notifyComplete(resp.StatusCode, respPreview, rec)
 		return
 	}
 
 	if triedAny && lastStatus > 0 {
 		writeRawError(w, lastStatus, lastCT, lastErrBody)
+		notifyComplete(lastStatus, lastErrBody, nil)
 		return
 	}
 	ct, body := dialect.FormatGatewayError(http.StatusServiceUnavailable, "all_upstreams_unavailable", "all eligible upstream channels/credentials are currently cooling down, quarantined, or at max concurrency")
 	writeRawError(w, http.StatusServiceUnavailable, ct, body)
+	notifyComplete(http.StatusServiceUnavailable, body, nil)
+}
+
+type previewStreamTap struct {
+	inner spi.StreamTap
+	buf   []byte
+	cap   int
+}
+
+func (p *previewStreamTap) OnChunk(chunk []byte) {
+	p.inner.OnChunk(chunk)
+	if len(p.buf) < p.cap {
+		rem := p.cap - len(p.buf)
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		p.buf = append(p.buf, chunk...)
+	}
+}
+
+func (p *previewStreamTap) OnResponseBody(body []byte) {
+	p.inner.OnResponseBody(body)
+	if len(p.buf) < p.cap {
+		rem := p.cap - len(p.buf)
+		if len(body) > rem {
+			body = body[:rem]
+		}
+		p.buf = append(p.buf, body...)
+	}
+}
+
+func (p *previewStreamTap) Result() (spi.TokenUsage, string, bool) {
+	return p.inner.Result()
+}
+
+func (p *previewStreamTap) EstimateOnAbort(reqBody []byte) spi.TokenUsage {
+	return p.inner.EstimateOnAbort(reqBody)
 }
 
 func (p *Pipeline) buildCandidates(snap *RuntimeSnapshot, dialectName string, match spi.RouteMatch, logicalModel string) []spi.Candidate {

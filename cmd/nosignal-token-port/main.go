@@ -110,7 +110,9 @@ func runServe(args []string) error {
 	}
 
 	reg := core.NewRegistry()
-	sqliteSink := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
+	ext := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
+	sqliteSink := ext.SQLiteSink
+	_ = ext.DebugTap
 
 	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
 	budget := accounting.NewBudgetTracker(cfg.Location, logger)
