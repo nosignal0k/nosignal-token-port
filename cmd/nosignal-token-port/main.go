@@ -112,7 +112,6 @@ func runServe(args []string) error {
 	reg := core.NewRegistry()
 	ext := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
 	sqliteSink := ext.SQLiteSink
-	_ = ext.DebugTap
 
 	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
 	budget := accounting.NewBudgetTracker(cfg.Location, logger)
@@ -184,6 +183,8 @@ func runServe(args []string) error {
 		Tracker:    tracker,
 		CredGuard:  credGuard,
 		KeyGuard:   keyGuard,
+		Budget:     budget,
+		DebugTap:   ext.DebugTap,
 		Store:      st,
 		OnReload: func(ctx context.Context) (int64, error) {
 			newCfg, err := config.LoadFile(*cfgPath)

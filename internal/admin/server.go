@@ -9,13 +9,16 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/nosignal0k/nosignal-token-port/extensions/debugtap"
+	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
 	"github.com/nosignal0k/nosignal-token-port/internal/core"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
+	"github.com/nosignal0k/nosignal-token-port/pkg/quotamath"
 )
 
-// ReloadHandler triggers a synchronous config reload + DB sync + snapshot swap.
+// ReloadHandler triggers a synchronous static config reload + SQLite snapshot rebuild.
 type ReloadHandler func(ctx context.Context) (newSnapshotVersion int64, err error)
 
 // ServerDeps bundles dependencies for the admin HTTP server (:8081).
@@ -28,34 +31,94 @@ type ServerDeps struct {
 	Tracker    *resilience.Tracker
 	CredGuard  *resilience.ConcurrencyGuard
 	KeyGuard   *resilience.ConcurrencyGuard
+	Budget     *accounting.BudgetTracker
+	DebugTap   *debugtap.RingTap
 	Store      store.Store
 	OnReload   ReloadHandler
+	UIHandler  http.Handler // Optional SPA handler mounted on non-/admin routes (P2-M6).
 }
 
 // Server serves the isolated management plane (:8081).
 type Server struct {
-	deps   ServerDeps
-	router chi.Router
-	srv    *http.Server
+	deps         ServerDeps
+	sessions     *sessionStore
+	loginLimiter *security.AuthFailLimiter
+	router       chi.Router
+	srv          *http.Server
 }
 
-// NewServer constructs the admin HTTP server with constant-time Bearer auth on /admin/v1/*.
+// NewServer constructs the admin HTTP server with dual HttpOnly Cookie + Bearer auth on /admin/v1/*.
 func NewServer(deps ServerDeps) *Server {
 	if deps.StartedAt.IsZero() {
 		deps.StartedAt = time.Now().UTC()
 	}
-	s := &Server{deps: deps}
+	s := &Server{
+		deps:         deps,
+		sessions:     newSessionStore(),
+		loginLimiter: security.NewAuthFailLimiter(10, 60*time.Second),
+	}
 	r := chi.NewRouter()
 	r.Get("/healthz", s.handleHealthz)
+
 	r.Route("/admin/v1", func(ar chi.Router) {
-		ar.Use(s.requireAdminToken)
-		ar.Get("/status", s.handleStatus)
-		ar.Get("/usage/summary", s.handleUsageSummary)
-		ar.Get("/usage/logs", s.handleUsageLogs)
-		ar.Get("/access-keys", s.handleAccessKeys)
-		ar.Post("/reload", s.handleReload)
-		ar.Post("/credentials/{id}/reset", s.handleResetCredential)
+		// Unauthenticated session bootstrap / login / logout routes.
+		ar.Get("/auth/session", s.handleAuthSession)
+		ar.Post("/auth/login", s.handleAuthLogin)
+		ar.Post("/auth/logout", s.handleAuthLogout)
+
+		// Protected management API (accepts either HttpOnly Session Cookie or Bearer token).
+		ar.Group(func(pr chi.Router) {
+			pr.Use(s.requireAdminAuth)
+
+			// Status, reload, resilience recovery.
+			pr.Get("/status", s.handleStatus)
+			pr.Post("/reload", s.handleReload)
+			pr.Post("/credentials/{id}/reset", s.handleResetCredential)
+			pr.Post("/credentials/{id}/models/{model}/unlock", s.handleUnlockModel)
+			pr.Post("/credentials/{id}/models/unlock", s.handleUnlockModel)
+
+			// Channels & Credentials CRUD.
+			pr.Get("/channels", s.handleListChannels)
+			pr.Post("/channels", s.handleCreateChannel)
+			pr.Put("/channels/{id}", s.handleUpdateChannel)
+			pr.Delete("/channels/{id}", s.handleDeleteChannel)
+			pr.Post("/channels/{id}/credentials", s.handleCreateCredential)
+			pr.Put("/credentials/{id}", s.handleUpdateCredential)
+			pr.Delete("/credentials/{id}", s.handleDeleteCredential)
+
+			// Access Keys CRUD.
+			pr.Get("/access-keys", s.handleAccessKeys)
+			pr.Post("/access-keys", s.handleCreateAccessKey)
+			pr.Put("/access-keys/{id}", s.handleUpdateAccessKey)
+			pr.Delete("/access-keys/{id}", s.handleDeleteAccessKey)
+
+			// Model Prices CRUD & Unpriced detection.
+			pr.Get("/model-prices", s.handleListModelPrices)
+			pr.Post("/model-prices", s.handleUpsertModelPrice)
+			pr.Put("/model-prices/{model}", s.handleUpsertModelPrice)
+			pr.Delete("/model-prices/{model}", s.handleDeleteModelPrice)
+			pr.Delete("/model-prices", s.handleDeleteModelPrice)
+
+			// Dynamic System Settings (global daily kill-switch, public gateway base URL).
+			pr.Get("/settings", s.handleGetSettings)
+			pr.Put("/settings", s.handleUpdateSettings)
+
+			// Usage Summary & Logs.
+			pr.Get("/usage/summary", s.handleUsageSummary)
+			pr.Get("/usage/logs", s.handleUsageLogs)
+
+			// In-memory 50-slot Debug Tap.
+			pr.Get("/debug-tap/status", s.handleDebugTapStatus)
+			pr.Post("/debug-tap/config", s.handleDebugTapConfig)
+			pr.Get("/debug-tap/entries", s.handleDebugTapEntries)
+			pr.Delete("/debug-tap/entries", s.handleDebugTapClear)
+		})
 	})
+
+	if deps.UIHandler != nil {
+		r.NotFound(deps.UIHandler.ServeHTTP)
+	}
+
 	s.router = r
 	s.srv = &http.Server{
 		Addr:              deps.ListenAddr,
@@ -79,21 +142,6 @@ func (s *Server) ListenAndServe() error {
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	return s.srv.Shutdown(ctx)
-}
-
-func (s *Server) requireAdminToken(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		var provided string
-		if len(auth) >= 7 && strings.EqualFold(auth[:7], "Bearer ") {
-			provided = strings.TrimSpace(auth[7:])
-		}
-		if !security.ConstantTimeTokenEqual(s.deps.AdminToken, provided) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized admin token"})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -174,14 +222,30 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		channels = append(channels, cv)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":          s.deps.Version,
-		"uptime_sec":       int64(time.Since(s.deps.StartedAt).Seconds()),
-		"snapshot_version": snap.Version,
-		"loaded_at":        snap.LoadedAt.Format(time.RFC3339),
-		"timezone":         snap.Config.Server.Timezone,
-		"channels":         channels,
-	})
+	var globalTodaySpendNano int64
+	if s.deps.Budget != nil {
+		globalTodaySpendNano = s.deps.Budget.Snapshot().GlobalTodayNano
+	}
+
+	resp := map[string]any{
+		"version":                  s.deps.Version,
+		"uptime_sec":               int64(time.Since(s.deps.StartedAt).Seconds()),
+		"snapshot_version":         snap.Version,
+		"loaded_at":                snap.LoadedAt.Format(time.RFC3339),
+		"timezone":                 snap.Config.Server.Timezone,
+		"data_listen":              snap.Config.Server.DataListen,
+		"admin_listen":             snap.Config.Server.AdminListen,
+		"global_daily_budget_nano": snap.GlobalDailyBudgetNano,
+		"global_daily_budget_usd":  quotamath.NanoToUSD(snap.GlobalDailyBudgetNano),
+		"global_today_spend_nano":  globalTodaySpendNano,
+		"global_today_spend_usd":   quotamath.NanoToUSD(globalTodaySpendNano),
+		"gateway_public_base_url":  snap.GatewayPublicBaseURL,
+		"channels":                 channels,
+	}
+	if s.deps.DebugTap != nil {
+		resp["debug_tap"] = s.deps.DebugTap.Status()
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +305,12 @@ func (s *Server) handleAccessKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var liveBudget *accounting.BudgetSnapshot
+	if s.deps.Budget != nil {
+		bSnap := s.deps.Budget.Snapshot()
+		liveBudget = &bSnap
+	}
+
 	type keyView struct {
 		store.AccessKeyRecord
 		InFlight int                  `json:"inflight"`
@@ -254,11 +324,21 @@ func (s *Server) handleAccessKeys(w http.ResponseWriter, r *http.Request) {
 		if s.deps.KeyGuard != nil {
 			inflight = s.deps.KeyGuard.InFlight(k.ID)
 		}
+		tStat := todayStats[k.ID]
+		mStat := monthStats[k.ID]
+		if liveBudget != nil {
+			if liveToday := liveBudget.KeyTodayNano[k.ID]; liveToday > tStat.CostNanoUSD {
+				tStat.CostNanoUSD = liveToday
+			}
+			if liveMonth := liveBudget.KeyMonthNano[k.ID]; liveMonth > mStat.CostNanoUSD {
+				mStat.CostNanoUSD = liveMonth
+			}
+		}
 		out = append(out, keyView{
 			AccessKeyRecord: k,
 			InFlight:        inflight,
-			Today:           todayStats[k.ID],
-			Month:           monthStats[k.ID],
+			Today:           tStat,
+			Month:           mStat,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
