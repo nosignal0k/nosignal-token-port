@@ -14,20 +14,25 @@ import (
 
 	"github.com/nosignal0k/nosignal-token-port/internal/config"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
+	"github.com/nosignal0k/nosignal-token-port/internal/store"
+	"github.com/nosignal0k/nosignal-token-port/pkg/quotamath"
 	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 	"golang.org/x/net/proxy"
 )
 
 // AccessKeyRuntime is the immutable runtime representation of a gateway Access Key.
 type AccessKeyRuntime struct {
-	ID             string
-	Name           string
-	Owner          string
-	KeyPrefix      string
-	HMAC           string
-	AllowedModels  []string
-	MaxConcurrency int
-	Enabled        bool
+	ID                string
+	Name              string
+	Owner             string
+	KeyPrefix         string
+	HMAC              string
+	AllowedModels     []string
+	MaxConcurrency    int
+	DailyBudgetNano   int64
+	MonthlyBudgetNano int64
+	BudgetAction      string
+	Enabled           bool
 }
 
 // AllowsModel checks whether logicalModel is permitted by AllowedModels (empty = allow all).
@@ -87,19 +92,22 @@ func (c *ChannelRuntime) SupportsModel(logicalModel string) (string, bool) {
 
 // RuntimeSnapshot is atomically swapped on config reload so hot-path reads are 100% wait-free.
 type RuntimeSnapshot struct {
-	Version           int64
-	LoadedAt          time.Time
-	Config            *config.Config
-	MasterKeys        *security.MasterKeys
-	Location          *time.Location
-	AccessKeys        []*AccessKeyRuntime
-	AccessKeysByHMAC  map[string]*AccessKeyRuntime
-	Channels          []*ChannelRuntime
-	ChannelsByDialect map[string][]*ChannelRuntime
-	ChannelsByID      map[string]*ChannelRuntime
-	CredentialsByID   map[string]*CredentialRuntime
-	DirectClient      *http.Client
-	ProxyClients      map[string]*http.Client
+	Version               int64
+	LoadedAt              time.Time
+	Config                *config.Config
+	MasterKeys            *security.MasterKeys
+	Location              *time.Location
+	AccessKeys            []*AccessKeyRuntime
+	AccessKeysByHMAC      map[string]*AccessKeyRuntime
+	Channels              []*ChannelRuntime
+	ChannelsByDialect     map[string][]*ChannelRuntime
+	ChannelsByID          map[string]*ChannelRuntime
+	CredentialsByID       map[string]*CredentialRuntime
+	ModelPrices           map[string]quotamath.ModelPriceNano
+	GlobalDailyBudgetNano int64
+	GatewayPublicBaseURL  string
+	DirectClient          *http.Client
+	ProxyClients          map[string]*http.Client
 }
 
 // UpstreamClient returns the http.Client configured for cred (direct safe SSRF client or proxy client).
@@ -126,9 +134,11 @@ func (m *SnapshotManager) Load() *RuntimeSnapshot {
 	return m.ptr.Load()
 }
 
-// BuildAndStore compiles a new immutable RuntimeSnapshot and atomically installs it.
+// BuildAndStore compiles a new immutable RuntimeSnapshot directly from a config.Config
+// (primarily used in unit tests without a SQLite database).
 func (m *SnapshotManager) BuildAndStore(cfg *config.Config, keys *security.MasterKeys) (*RuntimeSnapshot, error) {
-	snap, err := buildSnapshot(cfg, keys, m.version.Add(1))
+	bs := businessStateFromConfig(cfg, keys)
+	snap, err := buildSnapshotFromState(cfg, keys, bs, m.version.Add(1))
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +146,87 @@ func (m *SnapshotManager) BuildAndStore(cfg *config.Config, keys *security.Maste
 	return snap, nil
 }
 
-func buildSnapshot(cfg *config.Config, keys *security.MasterKeys, version int64) (*RuntimeSnapshot, error) {
+// BuildAndStoreFromStore hydrates business configuration (channels, encrypted credentials,
+// access keys, model prices, and global budget settings) from SQLite as the sole source of truth
+// and atomically installs a new RuntimeSnapshot.
+func (m *SnapshotManager) BuildAndStoreFromStore(ctx context.Context, cfg *config.Config, keys *security.MasterKeys, st store.Store) (*RuntimeSnapshot, error) {
+	bs, err := st.LoadBusinessState(ctx, keys)
+	if err != nil {
+		return nil, fmt.Errorf("load business state from sqlite: %w", err)
+	}
+	snap, err := buildSnapshotFromState(cfg, keys, bs, m.version.Add(1))
+	if err != nil {
+		return nil, err
+	}
+	m.ptr.Store(snap)
+	return snap, nil
+}
+
+func businessStateFromConfig(cfg *config.Config, keys *security.MasterKeys) *store.BusinessState {
+	bs := &store.BusinessState{
+		Channels:    make([]store.ChannelWithSecrets, 0, len(cfg.Channels)),
+		AccessKeys:  make([]store.AccessKeyWithHMAC, 0, len(cfg.AccessKeys)),
+		ModelPrices: make(map[string]quotamath.ModelPriceNano),
+		Settings: store.SystemSettings{
+			GlobalDailyBudgetNano: quotamath.USDToNano(cfg.Server.GlobalDailyBudgetUSD),
+			GatewayPublicBaseURL:  strings.TrimRight(strings.TrimSpace(cfg.Server.PublicBaseURL), "/"),
+		},
+	}
+	for _, ak := range cfg.AccessKeys {
+		action := ak.BudgetAction
+		if action == "" {
+			action = "warn_only"
+		}
+		bs.AccessKeys = append(bs.AccessKeys, store.AccessKeyWithHMAC{
+			ID:                ak.ID,
+			Name:              ak.Name,
+			OwnerLabel:        ak.Owner,
+			KeyPrefix:         security.AccessKeyPrefix(ak.Key),
+			KeyHMAC:           keys.HMACAccessKey(ak.Key),
+			AllowedModels:     append([]string(nil), ak.AllowedModels...),
+			MaxConcurrency:    ak.MaxConcurrency,
+			DailyBudgetNano:   quotamath.USDToNano(ak.DailyBudgetUSD),
+			MonthlyBudgetNano: quotamath.USDToNano(ak.MonthlyBudgetUSD),
+			BudgetAction:      action,
+			Enabled:           ak.IsEnabled(),
+		})
+	}
+	for _, ch := range cfg.Channels {
+		cws := store.ChannelWithSecrets{
+			ID:           ch.ID,
+			Name:         ch.Name,
+			Dialect:      ch.Dialect,
+			BaseURL:      ch.BaseURL,
+			Models:       append([]string(nil), ch.Models...),
+			ModelMapping: make(map[string]string, len(ch.ModelMapping)),
+			Priority:     ch.Priority,
+			Weight:       ch.Weight,
+			Enabled:      ch.IsEnabled(),
+			Credentials:  make([]store.CredentialSecretRecord, 0, len(ch.Credentials)),
+		}
+		for k, v := range ch.ModelMapping {
+			cws.ModelMapping[k] = v
+		}
+		for _, cr := range ch.Credentials {
+			cws.Credentials = append(cws.Credentials, store.CredentialSecretRecord{
+				ID:             cr.ID,
+				ChannelID:      ch.ID,
+				Name:           cr.Name,
+				AuthType:       cr.AuthType,
+				AuthHeader:     cr.AuthHeader,
+				APIKey:         cr.APIKey,
+				ProxyURL:       cr.ProxyURL,
+				Priority:       cr.Priority,
+				MaxConcurrency: cr.MaxConcurrency,
+				Enabled:        cr.IsEnabled(),
+			})
+		}
+		bs.Channels = append(bs.Channels, cws)
+	}
+	return bs
+}
+
+func buildSnapshotFromState(cfg *config.Config, keys *security.MasterKeys, bs *store.BusinessState, version int64) (*RuntimeSnapshot, error) {
 	dialTimeout := time.Duration(cfg.Timeouts.UpstreamDialSec) * time.Second
 	respHeaderTimeout := time.Duration(cfg.Timeouts.UpstreamResponseHeaderSec) * time.Second
 
@@ -161,37 +251,56 @@ func buildSnapshot(cfg *config.Config, keys *security.MasterKeys, version int64)
 
 	proxyClients := make(map[string]*http.Client)
 
-	snap := &RuntimeSnapshot{
-		Version:           version,
-		LoadedAt:          time.Now().UTC(),
-		Config:            cfg,
-		MasterKeys:        keys,
-		Location:          cfg.Location,
-		AccessKeysByHMAC:  make(map[string]*AccessKeyRuntime, len(cfg.AccessKeys)),
-		ChannelsByDialect: make(map[string][]*ChannelRuntime),
-		ChannelsByID:      make(map[string]*ChannelRuntime, len(cfg.Channels)),
-		CredentialsByID:   make(map[string]*CredentialRuntime),
-		DirectClient:      directClient,
-		ProxyClients:      proxyClients,
+	pricesCopy := make(map[string]quotamath.ModelPriceNano, len(bs.ModelPrices))
+	for k, v := range bs.ModelPrices {
+		pricesCopy[k] = v
 	}
 
-	for _, ak := range cfg.AccessKeys {
-		digest := keys.HMACAccessKey(ak.Key)
+	publicURL := bs.Settings.GatewayPublicBaseURL
+	if publicURL == "" {
+		publicURL = strings.TrimRight(strings.TrimSpace(cfg.Server.PublicBaseURL), "/")
+	}
+
+	snap := &RuntimeSnapshot{
+		Version:               version,
+		LoadedAt:              time.Now().UTC(),
+		Config:                cfg,
+		MasterKeys:            keys,
+		Location:              cfg.Location,
+		AccessKeysByHMAC:      make(map[string]*AccessKeyRuntime, len(bs.AccessKeys)),
+		ChannelsByDialect:     make(map[string][]*ChannelRuntime),
+		ChannelsByID:          make(map[string]*ChannelRuntime, len(bs.Channels)),
+		CredentialsByID:       make(map[string]*CredentialRuntime),
+		ModelPrices:           pricesCopy,
+		GlobalDailyBudgetNano: bs.Settings.GlobalDailyBudgetNano,
+		GatewayPublicBaseURL:  publicURL,
+		DirectClient:          directClient,
+		ProxyClients:          proxyClients,
+	}
+
+	for _, ak := range bs.AccessKeys {
+		action := ak.BudgetAction
+		if action == "" {
+			action = "warn_only"
+		}
 		rt := &AccessKeyRuntime{
-			ID:             ak.ID,
-			Name:           ak.Name,
-			Owner:          ak.Owner,
-			KeyPrefix:      security.AccessKeyPrefix(ak.Key),
-			HMAC:           digest,
-			AllowedModels:  append([]string(nil), ak.AllowedModels...),
-			MaxConcurrency: ak.MaxConcurrency,
-			Enabled:        ak.IsEnabled(),
+			ID:                ak.ID,
+			Name:              ak.Name,
+			Owner:             ak.OwnerLabel,
+			KeyPrefix:         ak.KeyPrefix,
+			HMAC:              ak.KeyHMAC,
+			AllowedModels:     append([]string(nil), ak.AllowedModels...),
+			MaxConcurrency:    ak.MaxConcurrency,
+			DailyBudgetNano:   ak.DailyBudgetNano,
+			MonthlyBudgetNano: ak.MonthlyBudgetNano,
+			BudgetAction:      action,
+			Enabled:           ak.Enabled,
 		}
 		snap.AccessKeys = append(snap.AccessKeys, rt)
-		snap.AccessKeysByHMAC[digest] = rt
+		snap.AccessKeysByHMAC[ak.KeyHMAC] = rt
 	}
 
-	for chIdx, ch := range cfg.Channels {
+	for chIdx, ch := range bs.Channels {
 		chRT := &ChannelRuntime{
 			ID:           ch.ID,
 			Name:         ch.Name,
@@ -199,7 +308,7 @@ func buildSnapshot(cfg *config.Config, keys *security.MasterKeys, version int64)
 			BaseURL:      ch.BaseURL,
 			Priority:     ch.Priority,
 			Order:        chIdx,
-			Enabled:      ch.IsEnabled(),
+			Enabled:      ch.Enabled,
 			Models:       append([]string(nil), ch.Models...),
 			ModelMapping: make(map[string]string, len(ch.ModelMapping)),
 		}
@@ -215,7 +324,7 @@ func buildSnapshot(cfg *config.Config, keys *security.MasterKeys, version int64)
 				Priority:       cr.Priority,
 				Order:          crIdx,
 				MaxConcurrency: cr.MaxConcurrency,
-				Enabled:        cr.IsEnabled(),
+				Enabled:        cr.Enabled,
 				Secret: spi.CredentialSecret{
 					ID:         cr.ID,
 					AuthType:   cr.AuthType,

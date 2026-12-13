@@ -17,7 +17,30 @@ const (
 	// DefaultMaxRequestClampNano caps a single request calculation at $10,000
 	// to prevent any malformed payload from overflowing downstream counters.
 	DefaultMaxRequestClampNano int64 = 10_000 * NanoPerUSD
+
+	// MaxBudgetNano caps configured budgets/prices safely below math.MaxInt64.
+	MaxBudgetNano int64 = 1_000_000_000 * NanoPerUSD
 )
+
+// USDToNano converts a non-negative USD floating-point amount to exact rounded Nano-USD.
+func USDToNano(usd float64) int64 {
+	if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, -1) {
+		return 0
+	}
+	if math.IsInf(usd, 1) {
+		return MaxBudgetNano
+	}
+	v := math.Round(usd * float64(NanoPerUSD))
+	if v >= float64(MaxBudgetNano) {
+		return MaxBudgetNano
+	}
+	return int64(v)
+}
+
+// NanoToUSD converts Nano-USD back to USD for API/UI presentation.
+func NanoToUSD(nano int64) float64 {
+	return float64(nano) / float64(NanoPerUSD)
+}
 
 // ModelPriceNano holds per-1M-token prices expressed in Nano-USD.
 // Reserved for Phase 2 billing; MVP keeps this contract stable and unit-tested.

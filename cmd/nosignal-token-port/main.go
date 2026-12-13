@@ -101,8 +101,12 @@ func runServe(args []string) error {
 		}
 	}()
 
-	if _, err := st.SyncConfig(context.Background(), cfg, masterKeys); err != nil {
-		return fmt.Errorf("initial config sync to sqlite: %w", err)
+	seeded, err := st.SeedIfEmpty(context.Background(), cfg, masterKeys)
+	if err != nil {
+		return fmt.Errorf("cold-start seed sqlite: %w", err)
+	}
+	if seeded {
+		logger.Info("seeded empty sqlite database from config.yaml")
 	}
 
 	reg := core.NewRegistry()
@@ -111,8 +115,8 @@ func runServe(args []string) error {
 	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
 
 	snaps := core.NewSnapshotManager()
-	if _, err := snaps.BuildAndStore(cfg, masterKeys); err != nil {
-		return fmt.Errorf("build initial runtime snapshot: %w", err)
+	if _, err := snaps.BuildAndStoreFromStore(context.Background(), cfg, masterKeys, st); err != nil {
+		return fmt.Errorf("build initial runtime snapshot from sqlite: %w", err)
 	}
 
 	tracker := resilience.NewTracker(resilience.Config{
@@ -136,23 +140,15 @@ func runServe(args []string) error {
 		if err != nil {
 			return 0, err
 		}
-		rotatedCreds, err := st.SyncConfig(ctx, newCfg, newMK)
+		snap, err := snaps.BuildAndStoreFromStore(ctx, newCfg, newMK, st)
 		if err != nil {
-			return 0, fmt.Errorf("sync reloaded config to sqlite: %w", err)
-		}
-		snap, err := snaps.BuildAndStore(newCfg, newMK)
-		if err != nil {
-			return 0, fmt.Errorf("build reloaded snapshot: %w", err)
+			return 0, fmt.Errorf("build reloaded snapshot from sqlite: %w", err)
 		}
 		tracker.UpdateConfig(resilience.Config{
 			ChannelBreakerThreshold: newCfg.Resilience.ChannelBreakerThreshold,
 			ChannelBreakerOpen:      time.Duration(newCfg.Resilience.ChannelBreakerOpenSec) * time.Second,
 			DefaultCooldown:         time.Duration(newCfg.Resilience.DefaultCooldownSec) * time.Second,
 		})
-		for _, credID := range rotatedCreds {
-			tracker.ResetCredential(credID)
-			logger.Info("credential API key rotated; cleared quarantine/cooldown state", "credential_id", credID)
-		}
 		sqliteSink.SetLocation(newCfg.Location)
 		return snap.Version, nil
 	}

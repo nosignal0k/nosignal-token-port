@@ -46,7 +46,7 @@ channels:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SyncConfig(ctx, cfg, mk); err != nil {
+	if _, err := st.SeedIfEmpty(ctx, cfg, mk); err != nil {
 		t.Fatal(err)
 	}
 

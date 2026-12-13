@@ -33,14 +33,16 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	DataListen    string `yaml:"data_listen"`
-	AdminListen   string `yaml:"admin_listen"`
-	AdminTokenEnv string `yaml:"admin_token_env"`
-	MasterKeyEnv  string `yaml:"master_key_env"`
-	DBPath        string `yaml:"db_path"`
-	Timezone      string `yaml:"timezone"`
-	LogLevel      string `yaml:"log_level"`
-	LogFormat     string `yaml:"log_format"`
+	DataListen           string  `yaml:"data_listen"`
+	AdminListen          string  `yaml:"admin_listen"`
+	AdminTokenEnv        string  `yaml:"admin_token_env"`
+	MasterKeyEnv         string  `yaml:"master_key_env"`
+	DBPath               string  `yaml:"db_path"`
+	Timezone             string  `yaml:"timezone"`
+	LogLevel             string  `yaml:"log_level"`
+	LogFormat            string  `yaml:"log_format"`
+	GlobalDailyBudgetUSD float64 `yaml:"global_daily_budget_usd"`
+	PublicBaseURL        string  `yaml:"public_base_url"`
 }
 
 type SecurityConfig struct {
@@ -68,13 +70,16 @@ type ResilienceConfig struct {
 }
 
 type AccessKeyConfig struct {
-	ID             string   `yaml:"id"`
-	Name           string   `yaml:"name"`
-	Owner          string   `yaml:"owner"`
-	Key            string   `yaml:"key"`
-	AllowedModels  []string `yaml:"allowed_models"`
-	MaxConcurrency int      `yaml:"max_concurrency"`
-	Enabled        *bool    `yaml:"enabled"`
+	ID               string   `yaml:"id"`
+	Name             string   `yaml:"name"`
+	Owner            string   `yaml:"owner"`
+	Key              string   `yaml:"key"`
+	AllowedModels    []string `yaml:"allowed_models"`
+	MaxConcurrency   int      `yaml:"max_concurrency"`
+	DailyBudgetUSD   float64  `yaml:"daily_budget_usd"`
+	MonthlyBudgetUSD float64  `yaml:"monthly_budget_usd"`
+	BudgetAction     string   `yaml:"budget_action"`
+	Enabled          *bool    `yaml:"enabled"`
 }
 
 func (a AccessKeyConfig) IsEnabled() bool {
@@ -221,6 +226,11 @@ func (c *Config) applyDefaults() {
 		if ak.ID == "" && ak.Name != "" {
 			ak.ID = "key-" + slugify(ak.Name)
 		}
+		if strings.TrimSpace(ak.BudgetAction) == "" {
+			ak.BudgetAction = "warn_only"
+		} else {
+			ak.BudgetAction = strings.ToLower(strings.TrimSpace(ak.BudgetAction))
+		}
 	}
 	for i := range c.Channels {
 		ch := &c.Channels[i]
@@ -309,6 +319,10 @@ func (c *Config) Validate() error {
 	}
 	c.Location = loc
 
+	if c.Server.GlobalDailyBudgetUSD < 0 {
+		return fmt.Errorf("server.global_daily_budget_usd cannot be negative")
+	}
+
 	if _, err := security.ParseAllowedCIDRs(c.Security.AllowedPrivateCIDRs); err != nil {
 		return fmt.Errorf("security.allowed_private_cidrs: %w", err)
 	}
@@ -341,6 +355,12 @@ func (c *Config) Validate() error {
 		seenRawKeys[ak.Key] = struct{}{}
 		if ak.MaxConcurrency < 0 {
 			return fmt.Errorf("access_keys[%d] (%s): max_concurrency cannot be negative", i, ak.Name)
+		}
+		if ak.DailyBudgetUSD < 0 || ak.MonthlyBudgetUSD < 0 {
+			return fmt.Errorf("access_keys[%d] (%s): budgets cannot be negative", i, ak.Name)
+		}
+		if ak.BudgetAction != "warn_only" && ak.BudgetAction != "block" {
+			return fmt.Errorf("access_keys[%d] (%s): invalid budget_action %q (want warn_only or block)", i, ak.Name, ak.BudgetAction)
 		}
 	}
 

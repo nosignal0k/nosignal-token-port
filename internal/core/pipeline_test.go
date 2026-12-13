@@ -41,8 +41,8 @@ func setupTestGateway(t *testing.T, yamlBody string) (*Pipeline, *store.SQLiteSt
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	if _, err := st.SyncConfig(context.Background(), cfg, mk); err != nil {
-		t.Fatalf("SyncConfig: %v", err)
+	if _, err := st.SeedIfEmpty(context.Background(), cfg, mk); err != nil {
+		t.Fatalf("SeedIfEmpty: %v", err)
 	}
 
 	reg := NewRegistry()
@@ -54,8 +54,8 @@ func setupTestGateway(t *testing.T, yamlBody string) (*Pipeline, *store.SQLiteSt
 	reg.SetTranslator(spi.NewNoopTranslator())
 
 	snaps := NewSnapshotManager()
-	if _, err := snaps.BuildAndStore(cfg, mk); err != nil {
-		t.Fatalf("BuildAndStore: %v", err)
+	if _, err := snaps.BuildAndStoreFromStore(context.Background(), cfg, mk, st); err != nil {
+		t.Fatalf("BuildAndStoreFromStore: %v", err)
 	}
 
 	tracker := resilience.NewTracker(resilience.Config{
