@@ -104,3 +104,49 @@ func TestConcurrencyGuardRace(t *testing.T) {
 		t.Fatalf("expected 0 in-flight after completion, got %d", cur)
 	}
 }
+
+func TestTrackerPerModelLockoutAntiCollateralDamage(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	tr := NewTracker(Config{DefaultCooldown: 60 * time.Second})
+	tr.nowFn = func() time.Time { return now }
+
+	// Lock only (cred-1, claude-opus-4-6) for 30s.
+	tr.RecordModelLockout("cred-1", "claude-opus-4-6", 30*time.Second, "429 tpm")
+	if tr.IsModelAvailable("cred-1", "claude-opus-4-6") {
+		t.Fatal("expected claude-opus-4-6 locked on cred-1")
+	}
+	// Sibling model on the SAME credential MUST stay healthy!
+	if !tr.IsModelAvailable("cred-1", "claude-haiku-4-5") {
+		t.Fatal("sibling model claude-haiku-4-5 must NOT be affected by claude-opus-4-6 lockout")
+	}
+	if !tr.IsCredentialAvailable("cred-1") {
+		t.Fatal("credential itself must stay available when only one model is locked")
+	}
+
+	views := tr.CredentialModelLockouts("cred-1")
+	if len(views) != 1 || views[0].Model != "claude-opus-4-6" || views[0].RemainingSec != 30 {
+		t.Fatalf("unexpected lockout views: %+v", views)
+	}
+
+	// Manual unlock works immediately.
+	if !tr.UnlockModel("cred-1", "claude-opus-4-6") {
+		t.Fatal("expected UnlockModel to return true")
+	}
+	if !tr.IsModelAvailable("cred-1", "claude-opus-4-6") {
+		t.Fatal("expected claude-opus-4-6 available right after manual unlock")
+	}
+
+	// Lazy expiration after duration elapses.
+	tr.RecordModelLockout("cred-1", "claude-sonnet-4-6", 20*time.Second, "429")
+	now = now.Add(21 * time.Second)
+	if !tr.IsModelAvailable("cred-1", "claude-sonnet-4-6") {
+		t.Fatal("expected lazy unlock after lockout expiry")
+	}
+
+	// ResetCredential clears all model lockouts too.
+	tr.RecordModelLockout("cred-1", "claude-opus-4-6", 60*time.Second, "429")
+	tr.ResetCredential("cred-1")
+	if len(tr.CredentialModelLockouts("cred-1")) != 0 {
+		t.Fatal("ResetCredential must clear model lockouts too")
+	}
+}

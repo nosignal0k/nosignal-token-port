@@ -209,11 +209,31 @@ func (d *Dialect) ClassifyError(statusCode int, headers http.Header, body []byte
 			retry = parseGoogleRetryDelay(body)
 		}
 		return spi.ClassifiedError{
-			Action:     spi.ErrCredCooldown,
+			Action:     spi.ErrModelLockout,
 			RetryAfter: retry,
 			Reason:     fmt.Sprintf("gemini RESOURCE_EXHAUSTED (http %d)", statusCode),
 		}
-	case "PERMISSION_DENIED", "UNAUTHENTICATED":
+	case "NOT_FOUND":
+		if strings.Contains(msg, "MODEL") {
+			return spi.ClassifiedError{
+				Action:     spi.ErrModelLockout,
+				RetryAfter: base.DefaultModelLockoutDuration,
+				Reason:     fmt.Sprintf("gemini model NOT_FOUND (http %d)", statusCode),
+			}
+		}
+	case "PERMISSION_DENIED":
+		if strings.Contains(msg, "MODEL") && !strings.Contains(msg, "API_KEY") && !strings.Contains(msg, "BILLING") {
+			return spi.ClassifiedError{
+				Action:     spi.ErrModelLockout,
+				RetryAfter: base.DefaultModelLockoutDuration,
+				Reason:     fmt.Sprintf("gemini model PERMISSION_DENIED (http %d)", statusCode),
+			}
+		}
+		return spi.ClassifiedError{
+			Action: spi.ErrCredQuarantine,
+			Reason: fmt.Sprintf("gemini %s (http %d)", statusStr, statusCode),
+		}
+	case "UNAUTHENTICATED":
 		return spi.ClassifiedError{
 			Action: spi.ErrCredQuarantine,
 			Reason: fmt.Sprintf("gemini %s (http %d)", statusStr, statusCode),

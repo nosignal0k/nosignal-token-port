@@ -131,6 +131,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		InFlight       int                             `json:"inflight"`
 		KeyMasked      string                          `json:"key_masked"`
 		Health         resilience.CredentialStatusView `json:"health"`
+		ModelLockouts  []resilience.ModelLockoutView   `json:"model_lockouts"`
 	}
 	type channelView struct {
 		ID          string                       `json:"id"`
@@ -167,6 +168,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 				InFlight:       inflight,
 				KeyMasked:      security.MaskKey(cr.Secret.APIKey),
 				Health:         s.deps.Tracker.CredentialStatus(cr.ID),
+				ModelLockouts:  s.deps.Tracker.CredentialModelLockouts(cr.ID),
 			})
 		}
 		channels = append(channels, cv)

@@ -145,14 +145,34 @@ func (d *Dialect) ClassifyError(statusCode int, headers http.Header, body []byte
 			Action: spi.ErrChannelFailure,
 			Reason: fmt.Sprintf("anthropic %s (http %d)", errType, statusCode),
 		}
-	case "authentication_error", "permission_error":
+	case "authentication_error":
 		return spi.ClassifiedError{
 			Action: spi.ErrCredQuarantine,
 			Reason: fmt.Sprintf("anthropic %s (http %d)", errType, statusCode),
 		}
+	case "permission_error":
+		if strings.Contains(errMsg, "model") {
+			return spi.ClassifiedError{
+				Action:     spi.ErrModelLockout,
+				RetryAfter: base.DefaultModelLockoutDuration,
+				Reason:     fmt.Sprintf("anthropic model permission_error (http %d)", statusCode),
+			}
+		}
+		return spi.ClassifiedError{
+			Action: spi.ErrCredQuarantine,
+			Reason: fmt.Sprintf("anthropic %s (http %d)", errType, statusCode),
+		}
+	case "not_found_error":
+		if strings.Contains(errMsg, "model") {
+			return spi.ClassifiedError{
+				Action:     spi.ErrModelLockout,
+				RetryAfter: base.DefaultModelLockoutDuration,
+				Reason:     fmt.Sprintf("anthropic model not_found_error (http %d)", statusCode),
+			}
+		}
 	case "rate_limit_error":
 		return spi.ClassifiedError{
-			Action:     spi.ErrCredCooldown,
+			Action:     spi.ErrModelLockout,
 			RetryAfter: base.ParseRetryAfter(headers, "anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-requests-reset"),
 			Reason:     fmt.Sprintf("anthropic rate_limit_error (http %d)", statusCode),
 		}

@@ -266,6 +266,9 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !p.tracker.IsCredentialAvailable(cand.CredentialID) {
 			continue
 		}
+		if cand.TargetModel != "" && !p.tracker.IsModelAvailable(cand.CredentialID, cand.TargetModel) {
+			continue
+		}
 		allowed, isProbe := p.tracker.TryEnterChannel(cand.ChannelID)
 		if !allowed {
 			continue
@@ -349,6 +352,14 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write(redactedBody)
 				return
 
+			case spi.ErrModelLockout:
+				if isProbe {
+					p.tracker.ReleaseProbeOnSkip(cand.ChannelID)
+				}
+				p.tracker.RecordModelLockout(cand.CredentialID, cand.TargetModel, classified.RetryAfter, classified.Reason)
+				releaseCred()
+				p.logger.Warn("model locked out on credential; failing over", "request_id", reqID, "channel", cand.ChannelName, "cred", cand.CredentialName, "model", cand.TargetModel, "reason", classified.Reason)
+
 			case spi.ErrCredCooldown:
 				if isProbe {
 					p.tracker.ReleaseProbeOnSkip(cand.ChannelID)
@@ -381,7 +392,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// 2xx Success: mark healthy, write downstream headers and stream zero-copy!
 		// STRICT RULE: Once WriteHeader is called below, NEVER retry or failover.
-		p.tracker.RecordSuccess(cand.ChannelID, cand.CredentialID)
+		p.tracker.RecordModelSuccess(cand.ChannelID, cand.CredentialID, cand.TargetModel)
 
 		// Detect SSE content-type in case upstream streams even when stream hint was absent.
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {

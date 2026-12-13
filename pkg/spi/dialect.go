@@ -47,6 +47,7 @@ type ErrorAction string
 
 const (
 	ErrClientPassThrough ErrorAction = "client_passthrough"
+	ErrModelLockout      ErrorAction = "model_lockout"
 	ErrCredCooldown      ErrorAction = "cred_cooldown"
 	ErrCredQuarantine    ErrorAction = "cred_quarantine"
 	ErrChannelFailure    ErrorAction = "channel_failure"

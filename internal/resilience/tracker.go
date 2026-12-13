@@ -1,16 +1,21 @@
 package resilience
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
 
 const (
 	StateHealthy         = "HEALTHY"
+	StateModelLocked     = "MODEL_LOCKED"
 	StateCredCooldown    = "CRED_COOLDOWN"
 	StateCredQuarantined = "CRED_QUARANTINED"
 	StateChannelOpen     = "CHANNEL_OPEN"
 	StateChannelHalfOpen = "CHANNEL_HALF_OPEN"
+
+	// DefaultModelPermissionLock is the lockout duration for model-scoped 403/404 errors.
+	DefaultModelPermissionLock = 15 * time.Minute
 )
 
 // Config controls circuit breaker and cooldown thresholds.
@@ -36,6 +41,23 @@ type credState struct {
 	lastReason    string
 }
 
+type modelLockKey struct {
+	credID string
+	model  string
+}
+
+type modelLockState struct {
+	lockedUntil time.Time
+	reason      string
+}
+
+// ModelLockoutView is a read-only snapshot of a single (Credential, Model) lockout.
+type ModelLockoutView struct {
+	Model        string `json:"model"`
+	RemainingSec int64  `json:"remaining_sec"`
+	Reason       string `json:"reason,omitempty"`
+}
+
 // ChannelStatusView is a read-only snapshot for admin status reporting.
 type ChannelStatusView struct {
 	State               string `json:"state"`
@@ -51,23 +73,26 @@ type CredentialStatusView struct {
 	LastReason           string `json:"last_reason,omitempty"`
 }
 
-// Tracker manages credential cooldown/quarantine and channel circuit breakers with lazy recovery.
+// Tracker manages 3-tier resilience: (Credential, Model) lockout, credential cooldown/quarantine,
+// and channel circuit breakers with lazy recovery.
 type Tracker struct {
-	mu       sync.Mutex
-	cfg      Config
-	channels map[string]*channelState
-	creds    map[string]*credState
-	nowFn    func() time.Time
+	mu         sync.Mutex
+	cfg        Config
+	channels   map[string]*channelState
+	creds      map[string]*credState
+	modelLocks map[modelLockKey]*modelLockState
+	nowFn      func() time.Time
 }
 
 // NewTracker constructs a Tracker with safe defaults.
 func NewTracker(cfg Config) *Tracker {
 	cfg = normalizeConfig(cfg)
 	return &Tracker{
-		cfg:      cfg,
-		channels: make(map[string]*channelState),
-		creds:    make(map[string]*credState),
-		nowFn:    time.Now,
+		cfg:        cfg,
+		channels:   make(map[string]*channelState),
+		creds:      make(map[string]*credState),
+		modelLocks: make(map[modelLockKey]*modelLockState),
+		nowFn:      time.Now,
 	}
 }
 
@@ -160,8 +185,95 @@ func (t *Tracker) IsCredentialAvailable(credID string) bool {
 	}
 }
 
+// IsModelAvailable returns true if (credID, model) is not locked or its lock expired lazily.
+func (t *Tracker) IsModelAvailable(credID, model string) bool {
+	if model == "" {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key := modelLockKey{credID: credID, model: model}
+	st, ok := t.modelLocks[key]
+	if !ok {
+		return true
+	}
+	if !t.nowFn().Before(st.lockedUntil) {
+		delete(t.modelLocks, key)
+		return true
+	}
+	return false
+}
+
+// RecordModelLockout isolates only (credID, model) so sibling models on the same credential stay healthy.
+func (t *Tracker) RecordModelLockout(credID, model string, duration time.Duration, reason string) time.Time {
+	if model == "" {
+		return t.RecordCredCooldown(credID, duration, reason)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if duration <= 0 {
+		duration = t.cfg.DefaultCooldown
+	}
+	until := t.nowFn().Add(duration)
+	t.modelLocks[modelLockKey{credID: credID, model: model}] = &modelLockState{
+		lockedUntil: until,
+		reason:      reason,
+	}
+	return until
+}
+
+// UnlockModel manually removes a single (credID, model) lockout.
+func (t *Tracker) UnlockModel(credID, model string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := modelLockKey{credID: credID, model: model}
+	if _, ok := t.modelLocks[key]; !ok {
+		return false
+	}
+	delete(t.modelLocks, key)
+	return true
+}
+
+// CredentialModelLockouts returns active (non-expired) model lockouts for credID.
+func (t *Tracker) CredentialModelLockouts(credID string) []ModelLockoutView {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.nowFn()
+	out := make([]ModelLockoutView, 0)
+	for key, st := range t.modelLocks {
+		if key.credID != credID {
+			continue
+		}
+		if !now.Before(st.lockedUntil) {
+			delete(t.modelLocks, key)
+			continue
+		}
+		rem := int64(st.lockedUntil.Sub(now).Seconds())
+		if rem == 0 {
+			rem = 1
+		}
+		out = append(out, ModelLockoutView{
+			Model:        key.model,
+			RemainingSec: rem,
+			Reason:       st.reason,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Model < out[j].Model
+	})
+	return out
+}
+
 // RecordSuccess marks both channel and credential healthy and closes any half-open probe.
 func (t *Tracker) RecordSuccess(channelID, credID string) {
+	t.RecordModelSuccess(channelID, credID, "")
+}
+
+// RecordModelSuccess marks channel, credential, and (credID, model) healthy.
+func (t *Tracker) RecordModelSuccess(channelID, credID, model string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -177,6 +289,9 @@ func (t *Tracker) RecordSuccess(channelID, credID string) {
 		st.state = StateHealthy
 		st.cooldownUntil = time.Time{}
 		st.lastReason = ""
+	}
+	if model != "" {
+		delete(t.modelLocks, modelLockKey{credID: credID, model: model})
 	}
 }
 
@@ -251,11 +366,17 @@ func (t *Tracker) RecordCredQuarantine(credID string, reason string) {
 	st.lastReason = reason
 }
 
-// ResetCredential restores a quarantined or cooling-down credential back to HEALTHY.
+// ResetCredential restores a quarantined or cooling-down credential back to HEALTHY
+// and clears all per-model lockouts belonging to that credential.
 func (t *Tracker) ResetCredential(credID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.creds, credID)
+	for key := range t.modelLocks {
+		if key.credID == credID {
+			delete(t.modelLocks, key)
+		}
+	}
 }
 
 // ChannelStatus returns the current status snapshot of a channel.

@@ -157,11 +157,23 @@ func (d *Dialect) NewStreamTap(isStream bool, _ spi.EndpointKind, _ []byte) spi.
 func (d *Dialect) ClassifyError(statusCode int, headers http.Header, body []byte) spi.ClassifiedError {
 	errCode := strings.ToLower(gjson.GetBytes(body, "error.code").String())
 	errType := strings.ToLower(gjson.GetBytes(body, "error.type").String())
+	errMsg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
 
 	if errCode == "insufficient_quota" || errType == "insufficient_quota" || errCode == "invalid_api_key" || errCode == "account_deactivated" {
 		return spi.ClassifiedError{
 			Action: spi.ErrCredQuarantine,
 			Reason: fmt.Sprintf("openai %s/%s (http %d)", errType, errCode, statusCode),
+		}
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusForbidden {
+		if errCode == "model_not_found" || errCode == "model_not_allowed" ||
+			strings.Contains(errMsg, "does not have access to model") ||
+			(strings.Contains(errMsg, "model") && (strings.Contains(errMsg, "does not exist") || strings.Contains(errMsg, "not found") || strings.Contains(errMsg, "not allowed"))) {
+			return spi.ClassifiedError{
+				Action:     spi.ErrModelLockout,
+				RetryAfter: base.DefaultModelLockoutDuration,
+				Reason:     fmt.Sprintf("openai model unavailable %s (http %d)", errCode, statusCode),
+			}
 		}
 	}
 	return base.DefaultClassifyError(statusCode, headers, body,

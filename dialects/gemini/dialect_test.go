@@ -74,10 +74,14 @@ func TestGeminiMatchPathRewriteQueryStripAndUsage(t *testing.T) {
 		t.Fatalf("unexpected countTokens match: %+v ok=%v", mCT, ok)
 	}
 
-	// 5. RESOURCE_EXHAUSTED with retryDelay classification.
+	// 5. RESOURCE_EXHAUSTED with retryDelay maps to model lockout; PERMISSION_DENIED maps to quarantine.
 	ce := d.ClassifyError(http.StatusTooManyRequests, http.Header{}, []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"42s"}]}}`))
-	if ce.Action != spi.ErrCredCooldown || ce.RetryAfter != 42*time.Second {
+	if ce.Action != spi.ErrModelLockout || ce.RetryAfter != 42*time.Second {
 		t.Fatalf("unexpected gemini 429 classification: %+v", ce)
+	}
+	ceNotFound := d.ClassifyError(http.StatusNotFound, http.Header{}, []byte(`{"error":{"code":404,"status":"NOT_FOUND","message":"models/gemini-99 is not found"}}`))
+	if ceNotFound.Action != spi.ErrModelLockout {
+		t.Fatalf("expected ErrModelLockout for model NOT_FOUND, got %+v", ceNotFound)
 	}
 	cePerm := d.ClassifyError(http.StatusForbidden, http.Header{}, []byte(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`))
 	if cePerm.Action != spi.ErrCredQuarantine {

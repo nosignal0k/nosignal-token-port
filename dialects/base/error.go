@@ -48,13 +48,17 @@ func parseRetryValue(raw string) time.Duration {
 	return 0
 }
 
-// DefaultClassifyError classifies standard HTTP error statuses into resilience actions.
+// DefaultModelLockoutDuration is the fallback lockout duration for model-scoped 403/404 errors.
+const DefaultModelLockoutDuration = 15 * time.Minute
+
+// DefaultClassifyError classifies standard HTTP error statuses into 3-tier resilience actions.
+// Under the anti-collateral-damage policy, standard HTTP 429 isolates only (Credential, Model).
 func DefaultClassifyError(statusCode int, headers http.Header, body []byte, extraRateLimitHeaders ...string) spi.ClassifiedError {
 	reason := fmt.Sprintf("upstream http %d", statusCode)
 	switch {
 	case statusCode == http.StatusTooManyRequests:
 		return spi.ClassifiedError{
-			Action:     spi.ErrCredCooldown,
+			Action:     spi.ErrModelLockout,
 			RetryAfter: ParseRetryAfter(headers, extraRateLimitHeaders...),
 			Reason:     reason,
 		}

@@ -92,12 +92,16 @@ func TestOpenAIMatchPrepareAndStreamTap(t *testing.T) {
 		t.Fatalf("unexpected lookup match: %+v ok=%v", mLookup, ok)
 	}
 
-	// 4. Error classification.
+	// 4. Error classification (anti-collateral-damage: 429 & model_not_found -> ErrModelLockout; insufficient_quota -> ErrCredQuarantine).
 	h := http.Header{}
 	h.Set("Retry-After", "12")
 	ce := d.ClassifyError(http.StatusTooManyRequests, h, []byte(`{"error":{"type":"rate_limit_exceeded"}}`))
-	if ce.Action != spi.ErrCredCooldown || ce.RetryAfter != 12*time.Second {
+	if ce.Action != spi.ErrModelLockout || ce.RetryAfter != 12*time.Second {
 		t.Fatalf("unexpected 429 classification: %+v", ce)
+	}
+	ceModel := d.ClassifyError(http.StatusNotFound, http.Header{}, []byte(`{"error":{"code":"model_not_found","message":"The model gpt-99 does not exist"}}`))
+	if ceModel.Action != spi.ErrModelLockout {
+		t.Fatalf("expected model_not_found to trigger ErrModelLockout, got %+v", ceModel)
 	}
 	ceQuota := d.ClassifyError(http.StatusTooManyRequests, http.Header{}, []byte(`{"error":{"code":"insufficient_quota"}}`))
 	if ceQuota.Action != spi.ErrCredQuarantine {

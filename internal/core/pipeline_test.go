@@ -257,8 +257,11 @@ channels:
 	if got := aliyunModelSeen.Load(); got != "deepseek-v3" {
 		t.Fatalf("expected rewritten model deepseek-v3 at aliyun, got %v", got)
 	}
-	if cs := tracker.CredentialStatus("cred-oai-1"); cs.State != resilience.StateCredCooldown {
-		t.Fatalf("expected cred-oai-1 in cooldown after 429, got %+v", cs)
+	if tracker.IsModelAvailable("cred-oai-1", "deepseek-chat") {
+		t.Fatalf("expected (cred-oai-1, deepseek-chat) locked out after 429")
+	}
+	if cs := tracker.CredentialStatus("cred-oai-1"); cs.State != resilience.StateHealthy {
+		t.Fatalf("expected cred-oai-1 itself to remain HEALTHY under anti-collateral model lockout, got %+v", cs)
 	}
 
 	// 3. Anthropic streaming + non-billable count_tokens.
@@ -450,5 +453,102 @@ channels:
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNotImplemented {
 		t.Fatalf("expected HTTP 501 from NoopTranslator, got %d", resp.StatusCode)
+	}
+}
+
+func TestPipelinePerModelLockoutDoesNotHarmSiblingModel(t *testing.T) {
+	var primaryOpusHits, primaryHaikuHits, backupOpusHits atomic.Int32
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "model-a") {
+			primaryOpusHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_exceeded","message":"model-a 429"}}`))
+			return
+		}
+		primaryHaikuHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok-b","choices":[{"message":{"content":"primary-b"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`))
+	}))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupOpusHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok-a-bak","choices":[{"message":{"content":"backup-a"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`))
+	}))
+	defer backup.Close()
+
+	gwKey, _ := security.GenerateAccessKey()
+	yamlCfg := fmt.Sprintf(`
+security:
+  allow_private_upstreams: true
+access_keys:
+  - id: "key-ml"
+    name: "ml-user"
+    key: %q
+channels:
+  - id: "ch-p1"
+    name: "primary"
+    dialect: "openai"
+    base_url: %q
+    priority: 1
+    models: ["model-a", "model-b"]
+    credentials:
+      - id: "cred-p1"
+        name: "c1"
+        api_key: "sk-p1"
+  - id: "ch-p2"
+    name: "backup"
+    dialect: "openai"
+    base_url: %q
+    priority: 2
+    models: ["model-a"]
+    credentials:
+      - id: "cred-p2"
+        name: "c2"
+        api_key: "sk-p2"
+`, gwKey, primary.URL, backup.URL)
+
+	pipe, _, _, _, _ := setupTestGateway(t, yamlCfg)
+	gw := httptest.NewServer(pipe)
+	defer gw.Close()
+
+	call := func(model string) string {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+gwKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s): %v", model, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("model %s unexpected status %d: %s", model, resp.StatusCode, string(b))
+		}
+		return string(b)
+	}
+
+	// 1. model-a hits 429 on primary -> locks (cred-p1, model-a) -> fails over to backup.
+	if got := call("model-a"); !strings.Contains(got, "backup-a") {
+		t.Fatalf("expected backup-a, got %s", got)
+	}
+	// 2. Second model-a request skips primary entirely (still locked!).
+	if got := call("model-a"); !strings.Contains(got, "backup-a") {
+		t.Fatalf("expected backup-a on 2nd call, got %s", got)
+	}
+	if primaryOpusHits.Load() != 1 || backupOpusHits.Load() != 2 {
+		t.Fatalf("expected primaryOpusHits=1 backupOpusHits=2, got %d / %d", primaryOpusHits.Load(), backupOpusHits.Load())
+	}
+
+	// 3. Sibling model-b on the SAME primary credential STILL routes directly to primary!
+	if got := call("model-b"); !strings.Contains(got, "primary-b") {
+		t.Fatalf("expected primary-b, got %s", got)
+	}
+	if primaryHaikuHits.Load() != 1 {
+		t.Fatalf("expected primaryHaikuHits=1, got %d", primaryHaikuHits.Load())
 	}
 }

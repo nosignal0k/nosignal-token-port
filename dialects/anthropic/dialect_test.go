@@ -78,9 +78,17 @@ func TestAnthropicMatchPrepareStreamTapAndAbortFallback(t *testing.T) {
 		t.Fatalf("unexpected count_tokens match: %+v ok=%v", ctMatch, ok)
 	}
 
-	// 5. Overloaded error (529) maps to channel failure.
+	// 5. Overloaded error (529) maps to channel failure; rate_limit_error maps to model lockout.
 	ce := d.ClassifyError(529, http.Header{}, []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`))
 	if ce.Action != spi.ErrChannelFailure {
 		t.Fatalf("expected ErrChannelFailure for overloaded_error, got %+v", ce)
+	}
+	ceRL := d.ClassifyError(http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}`))
+	if ceRL.Action != spi.ErrModelLockout {
+		t.Fatalf("expected ErrModelLockout for rate_limit_error, got %+v", ceRL)
+	}
+	ceModel := d.ClassifyError(http.StatusNotFound, http.Header{}, []byte(`{"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-99"}}`))
+	if ceModel.Action != spi.ErrModelLockout {
+		t.Fatalf("expected ErrModelLockout for model not_found_error, got %+v", ceModel)
 	}
 }
