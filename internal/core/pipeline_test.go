@@ -20,6 +20,7 @@ import (
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
+	"github.com/nosignal0k/nosignal-token-port/pkg/quotamath"
 	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 	"github.com/tidwall/gjson"
 )
@@ -550,5 +551,158 @@ channels:
 	}
 	if primaryHaikuHits.Load() != 1 {
 		t.Fatalf("expected primaryHaikuHits=1, got %d", primaryHaikuHits.Load())
+	}
+}
+
+func TestPipelineNanoUSDBillingAndBudgetEnforcement(t *testing.T) {
+	ctx := context.Background()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		model := "gpt-priced"
+		if strings.Contains(string(body), "gpt-unpriced") {
+			model = "gpt-unpriced"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// 1M prompt tokens (500k cached, 500k uncached) + 1M output tokens
+		_, _ = w.Write([]byte(`{"id":"bill-1","model":"` + model + `","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000000,"prompt_tokens_details":{"cached_tokens":500000},"completion_tokens":1000000}}`))
+	}))
+	defer upstream.Close()
+
+	kBlock, _ := security.GenerateAccessKey()
+	kWarn, _ := security.GenerateAccessKey()
+	yamlCfg := fmt.Sprintf(`
+server:
+  global_daily_budget_usd: 25.0
+security:
+  allow_private_upstreams: true
+access_keys:
+  - id: "key-block"
+    name: "blocked-member"
+    owner: "bob"
+    key: %q
+    daily_budget_usd: 10.0
+    budget_action: "block"
+  - id: "key-warn"
+    name: "warn-member"
+    owner: "alice"
+    key: %q
+    daily_budget_usd: 10.0
+    budget_action: "warn_only"
+channels:
+  - id: "ch-bill"
+    name: "oai-bill"
+    dialect: "openai"
+    base_url: %q
+    models: ["gpt-priced", "gpt-unpriced"]
+    credentials:
+      - id: "cred-bill"
+        name: "c1"
+        api_key: "sk-bill"
+`, kBlock, kWarn, upstream.URL)
+
+	cfg, err := config.Parse([]byte(yamlCfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk, _ := security.DeriveMasterKeys("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "bill.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.SeedIfEmpty(ctx, cfg, mk); err != nil {
+		t.Fatal(err)
+	}
+	// Price gpt-priced: $2/1M input, $0.50/1M cache_read, $10/1M output
+	// One call = 0.5M*$2 ($1.00) + 0.5M*$0.50 ($0.25) + 1M*$10 ($10.00) = $11.25!
+	if _, err := st.UpsertModelPrice(ctx, store.ModelPriceRecord{
+		ModelID:            "gpt-priced",
+		InputNanoPer1M:     quotamath.USDToNano(2.0),
+		CacheReadNanoPer1M: quotamath.USDToNano(0.5),
+		OutputNanoPer1M:    quotamath.USDToNano(10.0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry()
+	reg.RegisterDialect(openai.New())
+	reg.RegisterAuthenticator(NewStaticAPIKeyAuthenticator())
+	reg.SetRoutingPolicy(NewPriorityRelayPolicy())
+	reg.SetTranslator(spi.NewNoopTranslator())
+
+	snaps := NewSnapshotManager()
+	if _, err := snaps.BuildAndStoreFromStore(ctx, cfg, mk, st); err != nil {
+		t.Fatal(err)
+	}
+	budget := accounting.NewBudgetTracker(cfg.Location, nil)
+	sink := accounting.NewSQLiteBatchSink(st, cfg.Location, 10, 20*time.Millisecond, nil)
+	bus := accounting.NewBus(64, []spi.UsageSink{sink}, nil)
+	pipe := NewPipeline(PipelineDeps{
+		Registry:  reg,
+		Snapshots: snaps,
+		Tracker:   resilience.NewTracker(resilience.Config{}),
+		Budget:    budget,
+		Bus:       bus,
+		Store:     st,
+	})
+	gw := httptest.NewServer(pipe)
+	defer gw.Close()
+
+	send := func(key, model string) int {
+		req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Unpriced model succeeds and records $0.
+	if code := send(kBlock, "gpt-unpriced"); code != http.StatusOK {
+		t.Fatalf("expected 200 for unpriced model, got %d", code)
+	}
+	// 2. Priced call on kBlock bills $11.25 (exceeds $10 daily cap).
+	if code := send(kBlock, "gpt-priced"); code != http.StatusOK {
+		t.Fatalf("expected 200 for 1st priced call on kBlock, got %d", code)
+	}
+	// 3. Next call on kBlock is hard-blocked with HTTP 429!
+	if code := send(kBlock, "gpt-priced"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after kBlock exceeded $10 block cap, got %d", code)
+	}
+	// 4. kWarn ($11.25 -> global $22.50 < $25) succeeds; 2nd kWarn exceeds $10 warn_only -> STILL allowed, brings global to $33.75 >= $25!
+	if code := send(kWarn, "gpt-priced"); code != http.StatusOK {
+		t.Fatalf("expected 200 for 1st kWarn call, got %d", code)
+	}
+	if code := send(kWarn, "gpt-priced"); code != http.StatusOK {
+		t.Fatalf("expected 200 for 2nd kWarn call (warn_only allows), got %d", code)
+	}
+	// 5. Next call on kWarn hits global $25 kill-switch -> hard-blocked 429!
+	if code := send(kWarn, "gpt-priced"); code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from global daily kill-switch, got %d", code)
+	}
+
+	_ = bus.Close(ctx)
+	logs, err := st.ListUsageLogs(ctx, store.UsageLogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 4 {
+		t.Fatalf("expected 4 billed logs, got %d", len(logs))
+	}
+	expectedNano := quotamath.USDToNano(11.25)
+	var pricedCount, unpricedCount int
+	for _, l := range logs {
+		if l.ModelActual == "gpt-priced" && l.CostNanoUSD == expectedNano {
+			pricedCount++
+		}
+		if l.ModelActual == "gpt-unpriced" && l.CostNanoUSD == 0 {
+			unpricedCount++
+		}
+	}
+	if pricedCount != 3 || unpricedCount != 1 {
+		t.Fatalf("expected 3 priced ($11.25) and 1 unpriced ($0), got priced=%d unpriced=%d logs=%+v", pricedCount, unpricedCount, logs)
 	}
 }

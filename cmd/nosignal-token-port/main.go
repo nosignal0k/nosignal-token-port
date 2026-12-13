@@ -113,6 +113,10 @@ func runServe(args []string) error {
 	sqliteSink := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
 
 	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
+	budget := accounting.NewBudgetTracker(cfg.Location, logger)
+	if err := budget.Hydrate(context.Background(), st); err != nil {
+		return fmt.Errorf("hydrate budget tracker: %w", err)
+	}
 
 	snaps := core.NewSnapshotManager()
 	if _, err := snaps.BuildAndStoreFromStore(context.Background(), cfg, masterKeys, st); err != nil {
@@ -150,6 +154,7 @@ func runServe(args []string) error {
 			DefaultCooldown:         time.Duration(newCfg.Resilience.DefaultCooldownSec) * time.Second,
 		})
 		sqliteSink.SetLocation(newCfg.Location)
+		budget.SetLocation(newCfg.Location)
 		return snap.Version, nil
 	}
 
@@ -160,6 +165,7 @@ func runServe(args []string) error {
 		CredGuard:   credGuard,
 		KeyGuard:    keyGuard,
 		AuthLimiter: authLimiter,
+		Budget:      budget,
 		Bus:         bus,
 		Store:       st,
 		Logger:      logger,

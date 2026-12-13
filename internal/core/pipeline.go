@@ -17,6 +17,7 @@ import (
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
+	"github.com/nosignal0k/nosignal-token-port/pkg/quotamath"
 	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 )
 
@@ -32,6 +33,7 @@ type Pipeline struct {
 	catalog     *ModelCatalog
 	affinity    *ResponseAffinityCache
 	authLimiter *security.AuthFailLimiter
+	budget      *accounting.BudgetTracker
 	bus         *accounting.Bus
 	store       store.Store
 	logger      *slog.Logger
@@ -47,6 +49,7 @@ type PipelineDeps struct {
 	Catalog     *ModelCatalog
 	Affinity    *ResponseAffinityCache
 	AuthLimiter *security.AuthFailLimiter
+	Budget      *accounting.BudgetTracker
 	Bus         *accounting.Bus
 	Store       store.Store
 	Logger      *slog.Logger
@@ -80,6 +83,7 @@ func NewPipeline(deps PipelineDeps) *Pipeline {
 		catalog:     deps.Catalog,
 		affinity:    deps.Affinity,
 		authLimiter: deps.AuthLimiter,
+		budget:      deps.Budget,
 		bus:         deps.Bus,
 		store:       deps.Store,
 		logger:      deps.Logger,
@@ -191,6 +195,22 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ct, body := dialect.FormatGatewayError(http.StatusForbidden, "model_not_allowed", fmt.Sprintf("access key is not permitted to use model %q", logicalModel))
 		writeRawError(w, http.StatusForbidden, ct, body)
 		return
+	}
+
+	// 7.5 Lock-free atomic.Int64 budget guardrail (global daily kill-switch + per-Key daily/monthly budgets).
+	budgetLimit := accounting.BudgetLimit{
+		AccessKeyID:       ak.ID,
+		AccessKeyName:     ak.Name,
+		DailyBudgetNano:   ak.DailyBudgetNano,
+		MonthlyBudgetNano: ak.MonthlyBudgetNano,
+		Action:            ak.BudgetAction,
+	}
+	if match.Billable && p.budget != nil {
+		if bRes := p.budget.Check(budgetLimit, snap.GlobalDailyBudgetNano); !bRes.Allowed {
+			ct, body := dialect.FormatGatewayError(http.StatusTooManyRequests, bRes.ErrorCode, bRes.Message)
+			writeRawError(w, http.StatusTooManyRequests, ct, body)
+			return
+		}
 	}
 
 	// 8. Middleware BeforeForward hooks.
@@ -426,6 +446,13 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if totalMs < 0 {
 				totalMs = 0
 			}
+			var costNano int64
+			if price, ok := snap.ModelPrices[cand.TargetModel]; ok {
+				costNano = quotamath.CalculateCostNano(usage, price, 0)
+			}
+			if p.budget != nil && costNano > 0 {
+				p.budget.RecordSpend(budgetLimit, costNano, snap.GlobalDailyBudgetNano)
+			}
 			uRec := spi.UsageRecord{
 				RequestID:      reqID,
 				AccessKeyID:    ak.ID,
@@ -435,7 +462,7 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ModelRequested: logicalModel,
 				ModelActual:    cand.TargetModel,
 				Usage:          usage,
-				CostNanoUSD:    0, // MVP defers USD billing; fixed 0.
+				CostNanoUSD:    costNano,
 				TTFTMs:         copyRes.TTFTMs,
 				TotalMs:        totalMs,
 				HTTPStatus:     resp.StatusCode,
