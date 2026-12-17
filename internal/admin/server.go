@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/nosignal0k/nosignal-token-port/extensions/archiver"
 	"github.com/nosignal0k/nosignal-token-port/extensions/debugtap"
 	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
+	"github.com/nosignal0k/nosignal-token-port/internal/alerting"
 	"github.com/nosignal0k/nosignal-token-port/internal/core"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
@@ -33,6 +35,8 @@ type ServerDeps struct {
 	KeyGuard   *resilience.ConcurrencyGuard
 	Budget     *accounting.BudgetTracker
 	DebugTap   *debugtap.RingTap
+	Archiver   *archiver.Archiver
+	Alerts     *alerting.Dispatcher
 	Store      store.Store
 	OnReload   ReloadHandler
 	UIHandler  http.Handler // Optional SPA handler mounted on non-/admin routes (P2-M6).
@@ -112,6 +116,21 @@ func NewServer(deps ServerDeps) *Server {
 			pr.Post("/debug-tap/config", s.handleDebugTapConfig)
 			pr.Get("/debug-tap/entries", s.handleDebugTapEntries)
 			pr.Delete("/debug-tap/entries", s.handleDebugTapClear)
+
+			// Phase 3: Cold Archive management & manual execution.
+			pr.Get("/archive/status", s.handleArchiveStatus)
+			pr.Put("/archive/config", s.handleArchiveUpdateConfig)
+			pr.Post("/archive/test-s3", s.handleArchiveTestS3)
+			pr.Post("/archive/run", s.handleArchiveRunNow)
+			pr.Get("/archive/runs", s.handleArchiveListRuns)
+
+			// Phase 3: Proactive Alert channels & delivery audit log.
+			pr.Get("/alerts/channels", s.handleListAlertChannels)
+			pr.Post("/alerts/channels", s.handleCreateAlertChannel)
+			pr.Put("/alerts/channels/{id}", s.handleUpdateAlertChannel)
+			pr.Delete("/alerts/channels/{id}", s.handleDeleteAlertChannel)
+			pr.Post("/alerts/channels/{id}/test", s.handleTestAlertChannel)
+			pr.Get("/alerts/deliveries", s.handleListAlertDeliveries)
 		})
 	})
 

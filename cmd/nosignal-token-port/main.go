@@ -287,6 +287,8 @@ func runServe(args []string) error {
 		KeyGuard:   keyGuard,
 		Budget:     budget,
 		DebugTap:   ext.DebugTap,
+		Archiver:   arch,
+		Alerts:     alertDisp,
 		Store:      st,
 		UIHandler:  webui.NewHandler(),
 		OnReload: func(ctx context.Context) (int64, error) {
