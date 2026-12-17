@@ -38,6 +38,7 @@ type Pipeline struct {
 	authLimiter *security.AuthFailLimiter
 	budget      *accounting.BudgetTracker
 	bus         *accounting.Bus
+	alerts      spi.AlertEmitter
 	store       store.Store
 	logger      *slog.Logger
 }
@@ -54,6 +55,7 @@ type PipelineDeps struct {
 	AuthLimiter *security.AuthFailLimiter
 	Budget      *accounting.BudgetTracker
 	Bus         *accounting.Bus
+	Alerts      spi.AlertEmitter
 	Store       store.Store
 	Logger      *slog.Logger
 }
@@ -88,6 +90,7 @@ func NewPipeline(deps PipelineDeps) *Pipeline {
 		authLimiter: deps.AuthLimiter,
 		budget:      deps.Budget,
 		bus:         deps.Bus,
+		alerts:      deps.Alerts,
 		store:       deps.Store,
 		logger:      deps.Logger,
 	}
@@ -384,7 +387,9 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					DurationMs:     time.Since(attemptStart).Milliseconds(),
 				})
 			}
-			p.tracker.RecordChannelFailure(cand.ChannelID, isProbe, redactedErr)
+			if p.tracker.RecordChannelFailure(cand.ChannelID, isProbe, redactedErr) {
+				p.emitChannelOpen(cand, http.StatusBadGateway, redactedErr)
+			}
 			p.logger.Warn("upstream transport failed; failing over", "request_id", reqID, "channel", cand.ChannelName, "cred", cand.CredentialName, "err", redactedErr)
 			lastStatus = http.StatusBadGateway
 			lastCT, lastErrBody = dialect.FormatGatewayError(http.StatusBadGateway, "upstream_transport_error", redactedErr)
@@ -416,7 +421,9 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch classified.Action {
 			case spi.ErrClientPassThrough:
 				if isProbe {
-					p.tracker.RecordSuccess(cand.ChannelID, cand.CredentialID)
+					if p.tracker.RecordSuccess(cand.ChannelID, cand.CredentialID) {
+						p.emitChannelRecovered(cand)
+					}
 				}
 				releaseCred()
 				base.CopyFilteredHeaders(w.Header(), resp.Header)
@@ -447,13 +454,17 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if isProbe {
 					p.tracker.ReleaseProbeOnSkip(cand.ChannelID)
 				}
-				p.tracker.RecordCredQuarantine(cand.CredentialID, classified.Reason)
+				if p.tracker.RecordCredQuarantine(cand.CredentialID, classified.Reason) {
+					p.emitCredQuarantined(cand, resp.StatusCode, classified.Reason)
+				}
 				p.persistCredHealth(cand.CredentialID, resilience.StateCredQuarantined, nil)
 				releaseCred()
 				p.logger.Error("credential quarantined; failing over", "request_id", reqID, "channel", cand.ChannelName, "cred", cand.CredentialName, "reason", classified.Reason)
 
 			default: // ErrChannelFailure
-				p.tracker.RecordChannelFailure(cand.ChannelID, isProbe, classified.Reason)
+				if p.tracker.RecordChannelFailure(cand.ChannelID, isProbe, classified.Reason) {
+					p.emitChannelOpen(cand, resp.StatusCode, classified.Reason)
+				}
 				releaseCred()
 				p.logger.Warn("upstream channel failure; failing over", "request_id", reqID, "channel", cand.ChannelName, "status", resp.StatusCode, "reason", classified.Reason)
 			}
@@ -466,7 +477,9 @@ func (p *Pipeline) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// 2xx Success: mark healthy, write downstream headers and stream zero-copy!
 		// STRICT RULE: Once WriteHeader is called below, NEVER retry or failover.
-		p.tracker.RecordModelSuccess(cand.ChannelID, cand.CredentialID, cand.TargetModel)
+		if p.tracker.RecordModelSuccess(cand.ChannelID, cand.CredentialID, cand.TargetModel) {
+			p.emitChannelRecovered(cand)
+		}
 
 		// Detect SSE content-type in case upstream streams even when stream hint was absent.
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -689,6 +702,68 @@ func (p *Pipeline) persistCredHealth(credID, state string, until *time.Time) {
 	if err := p.store.UpdateCredentialHealth(ctx, credID, state, until); err != nil {
 		p.logger.Warn("persist credential health failed", "cred_id", credID, "state", state, "err", err)
 	}
+}
+
+func (p *Pipeline) emitCredQuarantined(cand spi.Candidate, statusCode int, reason string) {
+	if p.alerts == nil {
+		return
+	}
+	safeReason := security.RedactSecrets(reason)
+	p.alerts.Emit(spi.AlertEvent{
+		Type:     spi.AlertCredQuarantined,
+		Severity: spi.AlertSeverityCritical,
+		DedupKey: "cred_quarantined:" + cand.CredentialID,
+		Title:    fmt.Sprintf("Credential Quarantined (%s / %s)", cand.ChannelName, cand.CredentialName),
+		Message:  fmt.Sprintf("Upstream credential %q on channel %q entered CRED_QUARANTINED (HTTP %d: %s).", cand.CredentialName, cand.ChannelName, statusCode, safeReason),
+		Metadata: map[string]any{
+			"channel_id":      cand.ChannelID,
+			"channel_name":    cand.ChannelName,
+			"credential_id":   cand.CredentialID,
+			"credential_name": cand.CredentialName,
+			"dialect":         cand.Dialect,
+			"http_status":     statusCode,
+			"reason":          safeReason,
+		},
+	})
+}
+
+func (p *Pipeline) emitChannelOpen(cand spi.Candidate, statusCode int, reason string) {
+	if p.alerts == nil {
+		return
+	}
+	safeReason := security.RedactSecrets(reason)
+	p.alerts.Emit(spi.AlertEvent{
+		Type:     spi.AlertChannelOpen,
+		Severity: spi.AlertSeverityCritical,
+		DedupKey: "channel_open:" + cand.ChannelID,
+		Title:    fmt.Sprintf("Channel Circuit Breaker Opened (%s)", cand.ChannelName),
+		Message:  fmt.Sprintf("Upstream channel %q reached failure threshold and entered CHANNEL_OPEN (HTTP %d: %s).", cand.ChannelName, statusCode, safeReason),
+		Metadata: map[string]any{
+			"channel_id":   cand.ChannelID,
+			"channel_name": cand.ChannelName,
+			"dialect":      cand.Dialect,
+			"http_status":  statusCode,
+			"reason":       safeReason,
+		},
+	})
+}
+
+func (p *Pipeline) emitChannelRecovered(cand spi.Candidate) {
+	if p.alerts == nil {
+		return
+	}
+	p.alerts.Emit(spi.AlertEvent{
+		Type:     spi.AlertChannelRecovered,
+		Severity: spi.AlertSeverityInfo,
+		DedupKey: "channel_recovered:" + cand.ChannelID,
+		Title:    fmt.Sprintf("Channel Recovered (%s)", cand.ChannelName),
+		Message:  fmt.Sprintf("Upstream channel %q passed its half-open probe and returned to HEALTHY.", cand.ChannelName),
+		Metadata: map[string]any{
+			"channel_id":   cand.ChannelID,
+			"channel_name": cand.ChannelName,
+			"dialect":      cand.Dialect,
+		},
+	})
 }
 
 func writeRawError(w http.ResponseWriter, status int, contentType string, body []byte) {

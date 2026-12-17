@@ -120,3 +120,46 @@ channels:
 		t.Fatalf("expected clean day+month rollover, got %+v", afterRoll)
 	}
 }
+
+type captureAlertEmitter struct {
+	mu     sync.Mutex
+	events []spi.AlertEvent
+}
+
+func (c *captureAlertEmitter) Emit(evt spi.AlertEvent) {
+	c.mu.Lock()
+	c.events = append(c.events, evt)
+	c.mu.Unlock()
+}
+
+func TestBudgetTrackerEmits80And100AlertsOncePerPeriod(t *testing.T) {
+	bt := NewBudgetTracker(time.UTC, nil)
+	em := &captureAlertEmitter{}
+	bt.SetAlertEmitter(em)
+
+	lim := BudgetLimit{
+		AccessKeyID:     "k1",
+		AccessKeyName:   "dev-key",
+		DailyBudgetNano: quotamath.USDToNano(10.0),
+		Action:          "block",
+	}
+	globalCap := quotamath.USDToNano(20.0)
+
+	// Spend $8.00 -> triggers key daily 80% once.
+	bt.RecordSpend(lim, quotamath.USDToNano(8.0), globalCap)
+	// Spend $0.50 -> still under 100%, must NOT duplicate 80%.
+	bt.RecordSpend(lim, quotamath.USDToNano(0.5), globalCap)
+	// Spend $2.00 ($10.50 total) -> triggers key daily 100% once.
+	bt.RecordSpend(lim, quotamath.USDToNano(2.0), globalCap)
+	// Subsequent blocked Check must NOT duplicate key daily 100%.
+	if res := bt.Check(lim, globalCap); res.Allowed {
+		t.Fatalf("expected key daily budget block")
+	}
+
+	if len(em.events) != 2 {
+		t.Fatalf("expected 2 deduplicated budget alerts (80%% + 100%%), got %d: %+v", len(em.events), em.events)
+	}
+	if em.events[0].Type != spi.AlertBudgetWarn80 || em.events[1].Type != spi.AlertBudgetExceeded {
+		t.Fatalf("unexpected alert sequence: %+v", em.events)
+	}
+}

@@ -268,16 +268,22 @@ func (t *Tracker) CredentialModelLockouts(credID string) []ModelLockoutView {
 }
 
 // RecordSuccess marks both channel and credential healthy and closes any half-open probe.
-func (t *Tracker) RecordSuccess(channelID, credID string) {
-	t.RecordModelSuccess(channelID, credID, "")
+// Returns true when the channel transitioned from OPEN/HALF_OPEN back to HEALTHY.
+func (t *Tracker) RecordSuccess(channelID, credID string) bool {
+	return t.RecordModelSuccess(channelID, credID, "")
 }
 
 // RecordModelSuccess marks channel, credential, and (credID, model) healthy.
-func (t *Tracker) RecordModelSuccess(channelID, credID, model string) {
+// Returns true when the channel transitioned from OPEN/HALF_OPEN back to HEALTHY.
+func (t *Tracker) RecordModelSuccess(channelID, credID, model string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	recovered := false
 	if st, ok := t.channels[channelID]; ok {
+		if st.state == StateChannelHalfOpen || st.state == StateChannelOpen {
+			recovered = true
+		}
 		st.state = StateHealthy
 		st.consecutiveFailures = 0
 		st.openUntil = time.Time{}
@@ -293,10 +299,12 @@ func (t *Tracker) RecordModelSuccess(channelID, credID, model string) {
 	if model != "" {
 		delete(t.modelLocks, modelLockKey{credID: credID, model: model})
 	}
+	return recovered
 }
 
 // RecordChannelFailure updates channel failure streaks and opens/extends the circuit breaker.
-func (t *Tracker) RecordChannelFailure(channelID string, isProbe bool, reason string) {
+// Returns true when the channel transitioned from HEALTHY into CHANNEL_OPEN.
+func (t *Tracker) RecordChannelFailure(channelID string, isProbe bool, reason string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -306,6 +314,7 @@ func (t *Tracker) RecordChannelFailure(channelID string, isProbe bool, reason st
 		st = &channelState{state: StateHealthy}
 		t.channels[channelID] = st
 	}
+	prevState := st.state
 	st.lastReason = reason
 
 	if isProbe || st.state == StateChannelHalfOpen {
@@ -317,7 +326,7 @@ func (t *Tracker) RecordChannelFailure(channelID string, isProbe bool, reason st
 			dur = t.cfg.MaxChannelBreakerOpen
 		}
 		st.openUntil = now.Add(dur)
-		return
+		return false
 	}
 
 	st.consecutiveFailures++
@@ -325,7 +334,9 @@ func (t *Tracker) RecordChannelFailure(channelID string, isProbe bool, reason st
 		st.state = StateChannelOpen
 		st.backoffShift = 0
 		st.openUntil = now.Add(t.cfg.ChannelBreakerOpen)
+		return prevState != StateChannelOpen
 	}
+	return false
 }
 
 // RecordCredCooldown puts a credential into timed cooldown (e.g. HTTP 429).
@@ -352,7 +363,8 @@ func (t *Tracker) RecordCredCooldown(credID string, retryAfter time.Duration, re
 }
 
 // RecordCredQuarantine isolates a credential until reset or key rotation (e.g. 401/402/403).
-func (t *Tracker) RecordCredQuarantine(credID string, reason string) {
+// Returns true if the credential newly transitioned into CRED_QUARANTINED.
+func (t *Tracker) RecordCredQuarantine(credID string, reason string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -361,9 +373,11 @@ func (t *Tracker) RecordCredQuarantine(credID string, reason string) {
 		st = &credState{}
 		t.creds[credID] = st
 	}
+	transitioned := st.state != StateCredQuarantined
 	st.state = StateCredQuarantined
 	st.cooldownUntil = time.Time{}
 	st.lastReason = reason
+	return transitioned
 }
 
 // ResetCredential restores a quarantined or cooling-down credential back to HEALTHY

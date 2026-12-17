@@ -10,6 +10,7 @@ import (
 
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
 	"github.com/nosignal0k/nosignal-token-port/pkg/quotamath"
+	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 )
 
 // BudgetLimit describes the per-AccessKey budget limits and enforcement action.
@@ -51,6 +52,7 @@ type BudgetTracker struct {
 	keyToday    map[string]*atomic.Int64
 	keyMonth    map[string]*atomic.Int64
 	warned      map[string]struct{}
+	alerts      spi.AlertEmitter
 }
 
 // NewBudgetTracker creates an initialized BudgetTracker for loc.
@@ -81,6 +83,13 @@ func (b *BudgetTracker) SetLocation(loc *time.Location) {
 	}
 	b.mu.Lock()
 	b.loc = loc
+	b.mu.Unlock()
+}
+
+// SetAlertEmitter attaches an optional non-blocking alert emitter for 80%/100% budget thresholds.
+func (b *BudgetTracker) SetAlertEmitter(emitter spi.AlertEmitter) {
+	b.mu.Lock()
+	b.alerts = emitter
 	b.mu.Unlock()
 }
 
@@ -176,6 +185,24 @@ func (b *BudgetTracker) Check(limit BudgetLimit, globalDailyLimitNano int64) Bud
 	if globalDailyLimitNano > 0 {
 		spent := b.globalToday.Load()
 		if spent >= globalDailyLimitNano {
+			if b.warnOnce("global100:"+day, "global daily budget kill-switch reached",
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:global_daily:" + day,
+					Title:    "Global Daily Budget Kill-Switch Reached",
+					Message:  fmt.Sprintf("Team spend today ($%.4f) reached the global daily cap ($%.2f). New billable requests are blocked.", quotamath.NanoToUSD(spent), quotamath.NanoToUSD(globalDailyLimitNano)),
+					Metadata: map[string]any{
+						"scope":     "global_daily",
+						"day":       day,
+						"spent_usd": fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+						"limit_usd": fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano)),
+						"action":    "block",
+					},
+				})
+			}
 			return BudgetCheckResult{
 				Allowed:   false,
 				ErrorCode: "global_daily_budget_exceeded",
@@ -191,6 +218,28 @@ func (b *BudgetTracker) Check(limit BudgetLimit, globalDailyLimitNano int64) Bud
 			spent = c.Load()
 		}
 		if spent >= limit.DailyBudgetNano {
+			if b.warnOnce("day100:"+day+":"+limit.AccessKeyID, "access key daily budget reached",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"action", limit.Action,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:key_daily:" + day + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Daily Budget Reached (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q spent $%.4f today against its $%.2f daily budget (action: %s).", limit.AccessKeyName, quotamath.NanoToUSD(spent), quotamath.NanoToUSD(limit.DailyBudgetNano), limit.Action),
+					Metadata: map[string]any{
+						"scope":           "key_daily",
+						"day":             day,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano)),
+						"action":          limit.Action,
+					},
+				})
+			}
 			if limit.Action == "block" {
 				return BudgetCheckResult{
 					Allowed:   false,
@@ -198,10 +247,6 @@ func (b *BudgetTracker) Check(limit BudgetLimit, globalDailyLimitNano int64) Bud
 					Message:   fmt.Sprintf("access key daily budget ($%.2f) reached", quotamath.NanoToUSD(limit.DailyBudgetNano)),
 				}
 			}
-			b.warnOnce("day100:"+day+":"+limit.AccessKeyID, "access key daily budget reached (warn_only)",
-				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
-				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
-				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano)))
 		}
 	}
 
@@ -212,6 +257,28 @@ func (b *BudgetTracker) Check(limit BudgetLimit, globalDailyLimitNano int64) Bud
 			spent = c.Load()
 		}
 		if spent >= limit.MonthlyBudgetNano {
+			if b.warnOnce("month100:"+month+":"+limit.AccessKeyID, "access key monthly budget reached",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"action", limit.Action,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:key_monthly:" + month + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Monthly Budget Reached (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q spent $%.4f in %s against its $%.2f monthly budget (action: %s).", limit.AccessKeyName, quotamath.NanoToUSD(spent), month, quotamath.NanoToUSD(limit.MonthlyBudgetNano), limit.Action),
+					Metadata: map[string]any{
+						"scope":           "key_monthly",
+						"month":           month,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano)),
+						"action":          limit.Action,
+					},
+				})
+			}
 			if limit.Action == "block" {
 				return BudgetCheckResult{
 					Allowed:   false,
@@ -219,17 +286,13 @@ func (b *BudgetTracker) Check(limit BudgetLimit, globalDailyLimitNano int64) Bud
 					Message:   fmt.Sprintf("access key monthly budget ($%.2f) reached", quotamath.NanoToUSD(limit.MonthlyBudgetNano)),
 				}
 			}
-			b.warnOnce("month100:"+month+":"+limit.AccessKeyID, "access key monthly budget reached (warn_only)",
-				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
-				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(spent)),
-				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano)))
 		}
 	}
 
 	return BudgetCheckResult{Allowed: true}
 }
 
-// RecordSpend atomically accumulates costNano into global and per-key counters and logs 80%/100% warnings.
+// RecordSpend atomically accumulates costNano into global and per-key counters and logs/emits 80%/100% alerts.
 func (b *BudgetTracker) RecordSpend(limit BudgetLimit, costNano int64, globalDailyLimitNano int64) {
 	if costNano <= 0 {
 		return
@@ -239,30 +302,139 @@ func (b *BudgetTracker) RecordSpend(limit BudgetLimit, costNano int64, globalDai
 	gAfter := b.globalToday.Add(costNano)
 	if globalDailyLimitNano > 0 {
 		if gAfter >= globalDailyLimitNano {
-			b.warnOnce("global100:"+day, "global daily budget kill-switch reached",
+			if b.warnOnce("global100:"+day, "global daily budget kill-switch reached",
 				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(gAfter)),
-				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano)))
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:global_daily:" + day,
+					Title:    "Global Daily Budget Kill-Switch Reached",
+					Message:  fmt.Sprintf("Team spend today ($%.4f) reached the global daily cap ($%.2f).", quotamath.NanoToUSD(gAfter), quotamath.NanoToUSD(globalDailyLimitNano)),
+					Metadata: map[string]any{
+						"scope":     "global_daily",
+						"day":       day,
+						"spent_usd": fmt.Sprintf("%.4f", quotamath.NanoToUSD(gAfter)),
+						"limit_usd": fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano)),
+						"action":    "block",
+					},
+				})
+			}
 		} else if gAfter*10 >= globalDailyLimitNano*8 {
-			b.warnOnce("global80:"+day, "global daily budget exceeded 80%",
+			if b.warnOnce("global80:"+day, "global daily budget exceeded 80%",
 				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(gAfter)),
-				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano)))
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetWarn80,
+					Severity: spi.AlertSeverityWarning,
+					DedupKey: "budget_warn_80:global_daily:" + day,
+					Title:    "Global Daily Budget Exceeded 80%",
+					Message:  fmt.Sprintf("Team spend today reached $%.4f / $%.2f (>= 80%%).", quotamath.NanoToUSD(gAfter), quotamath.NanoToUSD(globalDailyLimitNano)),
+					Metadata: map[string]any{
+						"scope":     "global_daily",
+						"day":       day,
+						"spent_usd": fmt.Sprintf("%.4f", quotamath.NanoToUSD(gAfter)),
+						"limit_usd": fmt.Sprintf("%.2f", quotamath.NanoToUSD(globalDailyLimitNano)),
+					},
+				})
+			}
 		}
 	}
 
 	dayAfter := b.getCounter(b.keyToday, limit.AccessKeyID, true).Add(costNano)
-	if limit.DailyBudgetNano > 0 && dayAfter*10 >= limit.DailyBudgetNano*8 {
-		b.warnOnce("day80:"+day+":"+limit.AccessKeyID, "access key daily budget exceeded 80%",
-			"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
-			"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(dayAfter)),
-			"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano)))
+	if limit.DailyBudgetNano > 0 {
+		if dayAfter >= limit.DailyBudgetNano {
+			if b.warnOnce("day100:"+day+":"+limit.AccessKeyID, "access key daily budget reached",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(dayAfter)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:key_daily:" + day + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Daily Budget Reached (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q reached $%.4f / $%.2f daily budget (action: %s).", limit.AccessKeyName, quotamath.NanoToUSD(dayAfter), quotamath.NanoToUSD(limit.DailyBudgetNano), limit.Action),
+					Metadata: map[string]any{
+						"scope":           "key_daily",
+						"day":             day,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(dayAfter)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano)),
+						"action":          limit.Action,
+					},
+				})
+			}
+		} else if dayAfter*10 >= limit.DailyBudgetNano*8 {
+			if b.warnOnce("day80:"+day+":"+limit.AccessKeyID, "access key daily budget exceeded 80%",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(dayAfter)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetWarn80,
+					Severity: spi.AlertSeverityWarning,
+					DedupKey: "budget_warn_80:key_daily:" + day + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Daily Budget Exceeded 80%% (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q spent $%.4f / $%.2f today (>= 80%%).", limit.AccessKeyName, quotamath.NanoToUSD(dayAfter), quotamath.NanoToUSD(limit.DailyBudgetNano)),
+					Metadata: map[string]any{
+						"scope":           "key_daily",
+						"day":             day,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(dayAfter)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.DailyBudgetNano)),
+					},
+				})
+			}
+		}
 	}
 
 	monthAfter := b.getCounter(b.keyMonth, limit.AccessKeyID, true).Add(costNano)
-	if limit.MonthlyBudgetNano > 0 && monthAfter*10 >= limit.MonthlyBudgetNano*8 {
-		b.warnOnce("month80:"+month+":"+limit.AccessKeyID, "access key monthly budget exceeded 80%",
-			"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
-			"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(monthAfter)),
-			"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano)))
+	if limit.MonthlyBudgetNano > 0 {
+		if monthAfter >= limit.MonthlyBudgetNano {
+			if b.warnOnce("month100:"+month+":"+limit.AccessKeyID, "access key monthly budget reached",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(monthAfter)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetExceeded,
+					Severity: spi.AlertSeverityCritical,
+					DedupKey: "budget_exceeded:key_monthly:" + month + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Monthly Budget Reached (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q reached $%.4f / $%.2f monthly budget for %s (action: %s).", limit.AccessKeyName, quotamath.NanoToUSD(monthAfter), quotamath.NanoToUSD(limit.MonthlyBudgetNano), month, limit.Action),
+					Metadata: map[string]any{
+						"scope":           "key_monthly",
+						"month":           month,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(monthAfter)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano)),
+						"action":          limit.Action,
+					},
+				})
+			}
+		} else if monthAfter*10 >= limit.MonthlyBudgetNano*8 {
+			if b.warnOnce("month80:"+month+":"+limit.AccessKeyID, "access key monthly budget exceeded 80%",
+				"access_key_id", limit.AccessKeyID, "access_key", limit.AccessKeyName,
+				"spent_usd", fmt.Sprintf("%.4f", quotamath.NanoToUSD(monthAfter)),
+				"limit_usd", fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano))) {
+				b.emitAlert(spi.AlertEvent{
+					Type:     spi.AlertBudgetWarn80,
+					Severity: spi.AlertSeverityWarning,
+					DedupKey: "budget_warn_80:key_monthly:" + month + ":" + limit.AccessKeyID,
+					Title:    fmt.Sprintf("Access Key Monthly Budget Exceeded 80%% (%s)", limit.AccessKeyName),
+					Message:  fmt.Sprintf("Access key %q spent $%.4f / $%.2f in %s (>= 80%%).", limit.AccessKeyName, quotamath.NanoToUSD(monthAfter), quotamath.NanoToUSD(limit.MonthlyBudgetNano), month),
+					Metadata: map[string]any{
+						"scope":           "key_monthly",
+						"month":           month,
+						"access_key_id":   limit.AccessKeyID,
+						"access_key_name": limit.AccessKeyName,
+						"spent_usd":       fmt.Sprintf("%.4f", quotamath.NanoToUSD(monthAfter)),
+						"limit_usd":       fmt.Sprintf("%.2f", quotamath.NanoToUSD(limit.MonthlyBudgetNano)),
+					},
+				})
+			}
+		}
 	}
 }
 
@@ -289,19 +461,29 @@ func (b *BudgetTracker) Snapshot() BudgetSnapshot {
 	}
 }
 
-func (b *BudgetTracker) warnOnce(dedupKey, msg string, attrs ...any) {
+func (b *BudgetTracker) warnOnce(dedupKey, msg string, attrs ...any) bool {
 	b.mu.RLock()
 	_, seen := b.warned[dedupKey]
 	b.mu.RUnlock()
 	if seen {
-		return
+		return false
 	}
 	b.mu.Lock()
 	if _, seen = b.warned[dedupKey]; seen {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	b.warned[dedupKey] = struct{}{}
 	b.mu.Unlock()
 	b.logger.Warn(msg, attrs...)
+	return true
+}
+
+func (b *BudgetTracker) emitAlert(evt spi.AlertEvent) {
+	b.mu.RLock()
+	em := b.alerts
+	b.mu.RUnlock()
+	if em != nil {
+		em.Emit(evt)
+	}
 }

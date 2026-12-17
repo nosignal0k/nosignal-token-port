@@ -150,3 +150,41 @@ func TestTrackerPerModelLockoutAntiCollateralDamage(t *testing.T) {
 		t.Fatal("ResetCredential must clear model lockouts too")
 	}
 }
+
+func TestTrackerTransitionBooleansForAlerts(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	tr := NewTracker(Config{
+		ChannelBreakerThreshold: 2,
+		ChannelBreakerOpen:      10 * time.Second,
+	})
+	tr.nowFn = func() time.Time { return now }
+
+	if !tr.RecordCredQuarantine("cred-1", "401") {
+		t.Fatal("first quarantine must report transitioned=true")
+	}
+	if tr.RecordCredQuarantine("cred-1", "401") {
+		t.Fatal("duplicate quarantine must report transitioned=false")
+	}
+
+	if tr.RecordChannelFailure("ch-1", false, "502") {
+		t.Fatal("below threshold must report opened=false")
+	}
+	if !tr.RecordChannelFailure("ch-1", false, "502") {
+		t.Fatal("crossing threshold must report opened=true")
+	}
+	if tr.RecordChannelFailure("ch-1", false, "502") {
+		t.Fatal("already-open channel must report opened=false")
+	}
+
+	now = now.Add(11 * time.Second)
+	allowed, isProbe := tr.TryEnterChannel("ch-1")
+	if !allowed || !isProbe {
+		t.Fatal("expected half-open probe admission")
+	}
+	if !tr.RecordModelSuccess("ch-1", "cred-2", "gpt-4o") {
+		t.Fatal("probe success must report recovered=true")
+	}
+	if tr.RecordModelSuccess("ch-1", "cred-2", "gpt-4o") {
+		t.Fatal("already-healthy success must report recovered=false")
+	}
+}
