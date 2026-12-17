@@ -716,6 +716,35 @@ tbody tr.clickable:hover { background: rgba(0, 0, 0, 0.022); cursor: pointer; }
   gap: 14px;
 }
 
+.event-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.event-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: all 150ms var(--ease);
+}
+.event-chip:hover {
+  border-color: rgba(0, 113, 227, 0.45);
+  color: var(--ink-primary);
+}
+.event-chip.active {
+  background: var(--blue-soft);
+  border-color: rgba(0, 113, 227, 0.35);
+  color: var(--blue);
+}
+
 /* Soft Code Surface */
 .code-well {
   background: var(--bg-well);

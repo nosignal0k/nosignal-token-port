@@ -236,6 +236,103 @@ export interface CapturedEntry {
   failover_trace: FailoverAttempt[];
 }
 
+export interface ArchiveSettings {
+  enabled: boolean;
+  retention_days: number;
+  schedule_time: string;
+  archive_logs_enabled: boolean;
+  target_type: "local" | "s3";
+  local_dir: string;
+  s3_endpoint: string;
+  s3_region: string;
+  s3_bucket: string;
+  s3_prefix: string;
+  s3_access_key_id: string;
+  has_s3_secret: boolean;
+  s3_force_path_style: boolean;
+  updated_at: string;
+}
+
+export interface UsageHotStats {
+  total_rows: number;
+  eligible_rows: number;
+  oldest_created_at?: string;
+  total_archived_rows: number;
+  total_raw_bytes: number;
+  total_compressed_bytes: number;
+  total_completed_runs: number;
+  last_run_at?: string;
+}
+
+export interface ArchiveStatusResponse {
+  settings: ArchiveSettings;
+  running: boolean;
+  log_dir_enabled: boolean;
+  next_scheduled_run: string;
+  cutoff_bound: string;
+  hot_stats: UsageHotStats;
+}
+
+export interface ArchiveRunItem {
+  id: number;
+  trigger_mode: string;
+  scope: string;
+  target_type: string;
+  status: string;
+  target_day: string;
+  rows_archived: number;
+  rows_deleted: number;
+  files_archived: number;
+  raw_bytes: number;
+  compressed_bytes: number;
+  sha256: string;
+  artifact_path: string;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string;
+  duration_ms: number;
+}
+
+export interface AlertChannelItem {
+  id: string;
+  name: string;
+  type: "telegram" | "webhook";
+  enabled: boolean;
+  events: string[];
+  cooldown_sec: number;
+  config_summary: string;
+  has_secret: boolean;
+  updated_at: string;
+}
+
+export interface AlertDeliveryItem {
+  id: number;
+  channel_id: string;
+  channel_name: string;
+  channel_type: string;
+  event_type: string;
+  severity: string;
+  dedup_key: string;
+  title: string;
+  status: string;
+  http_status: number;
+  error_message?: string;
+  is_test: boolean;
+  created_at: string;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = bytes;
+  let idx = 0;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  return `${v >= 100 || idx === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "same-origin",
@@ -360,4 +457,53 @@ export const api = {
       body: JSON.stringify({ enabled, access_key_id: accessKeyId, ttl_minutes: ttlMinutes }),
     }),
   debugTapClear: () => request<{ status: string }>("/admin/v1/debug-tap/entries", { method: "DELETE" }),
+
+  archiveStatus: () => request<ArchiveStatusResponse>("/admin/v1/archive/status"),
+  archiveUpdateConfig: (payload: Record<string, unknown>) =>
+    request<{ settings: ArchiveSettings; next_scheduled_run: string }>("/admin/v1/archive/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  archiveTestS3: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; latency_ms: number; error?: string }>("/admin/v1/archive/test-s3", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  archiveRunNow: () =>
+    request<{ ok: boolean; error?: string; summary: { status: string; rows_archived: number; rows_deleted: number; files_archived: number } }>(
+      "/admin/v1/archive/run",
+      { method: "POST" }
+    ),
+  archiveListRuns: (limit = 50) =>
+    request<{ data: ArchiveRunItem[] }>(`/admin/v1/archive/runs?limit=${limit}`),
+
+  listAlertChannels: () =>
+    request<{ data: AlertChannelItem[]; available_events: string[] }>("/admin/v1/alerts/channels"),
+  createAlertChannel: (payload: Record<string, unknown>) =>
+    request<{ channel: AlertChannelItem }>("/admin/v1/alerts/channels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateAlertChannel: (id: string, payload: Record<string, unknown>) =>
+    request<{ channel: AlertChannelItem }>(`/admin/v1/alerts/channels/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteAlertChannel: (id: string) =>
+    request<{ status: string; id: string }>(`/admin/v1/alerts/channels/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  testAlertChannel: (id: string) =>
+    request<{ ok: boolean; latency_ms: number; delivery: AlertDeliveryItem }>(
+      `/admin/v1/alerts/channels/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+  listAlertDeliveries: (params?: { limit?: number; channel_id?: string; status?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.limit) q.set("limit", String(params.limit));
+    if (params?.channel_id) q.set("channel_id", params.channel_id);
+    if (params?.status) q.set("status", params.status);
+    const qs = q.toString();
+    return request<{ data: AlertDeliveryItem[] }>("/admin/v1/alerts/deliveries" + (qs ? "?" + qs : ""));
+  },
 };

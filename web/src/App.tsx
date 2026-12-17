@@ -6,10 +6,11 @@ import { DICT, type Lang } from "./i18n";
 import { AccessKeysPage } from "./pages/AccessKeysPage";
 import { ChannelsPage } from "./pages/ChannelsPage";
 import { LogsTapPage } from "./pages/LogsTapPage";
+import { OperationsPage } from "./pages/OperationsPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PricingPage } from "./pages/PricingPage";
 
-type PageID = "overview" | "channels" | "keys" | "pricing" | "logs";
+type PageID = "overview" | "channels" | "keys" | "pricing" | "logs" | "ops";
 
 export function App() {
   const [lang, setLang] = useState<Lang>(() => {
@@ -121,7 +122,7 @@ export function App() {
   }, 0);
   const tapActive = Boolean(status?.debug_tap?.enabled);
 
-  const navOrder: PageID[] = ["overview", "channels", "keys", "pricing", "logs"];
+  const navOrder: PageID[] = ["overview", "channels", "keys", "pricing", "logs", "ops"];
 
   return (
     <>
@@ -216,6 +217,13 @@ export function App() {
             dict={dict}
             onNotify={notify}
             onDataChanged={loadStatus}
+            onUnauthorized={handleUnauthorized}
+          />
+        )}
+        {page === "ops" && (
+          <OperationsPage
+            dict={dict}
+            onNotify={notify}
             onUnauthorized={handleUnauthorized}
           />
         )}

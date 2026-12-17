@@ -1,8 +1,8 @@
 # 复制到 deploy/data/config.yaml 后按需修改
-# Phase 2 说明：
-#   - 静态系统参数（端口、时区、安全护栏、超时、容灾阈值）由本文件维护并支持保存热重载；
-#   - 业务动态配置（渠道、凭据、成员密钥、5 维模型单价、全局预算总闸）统一以 SQLite 为唯一主源，
-#     通过 :8081 内嵌 Web 控制台维护；下方 access_keys / channels 仅在首次空库冷启动时导入一次。
+# Phase 3 说明：
+#   - 静态系统参数（端口、时区、可选滚动日志目录、安全护栏、超时、容灾阈值）由本文件维护并支持保存热重载；
+#   - 业务动态配置（渠道、凭据、成员密钥、5 维模型单价、全局预算总闸、Zstd 冷归档策略、Telegram/Webhook 告警通道）
+#     统一以 SQLite 为唯一主源，通过 :8081 内嵌 Web 控制台维护；下方 access_keys / channels 仅在首次空库冷启动时导入一次。
 #   - 成员 Access Key 必须严格符合 sk-ns-<random>_<crc32> 格式，可在 Web 控制台一键签发或运行：
 #     nosignal-token-port keygen
 
@@ -12,7 +12,8 @@ server:
   admin_token_env: "NOSIGNAL_ADMIN_TOKEN"
   master_key_env: "NOSIGNAL_MASTER_KEY"
   db_path: "/app/data/nosignal-token-port.db"
-  timezone: "Asia/Shanghai"                 # 按自然日统计汇总与预算翻转时区
+  log_dir: ""                               # 可选：配置目录（如 /app/data/logs）时双写按天/50MB 滚动运行日志并纳入冷归档；留空仅输出 stdout
+  timezone: "Asia/Shanghai"                 # 按自然日统计汇总、预算翻转与定时归档时区
   log_level: "info"
   log_format: "json"
   global_daily_budget_usd: 100.0            # 全局单日消费熔断总闸（0 表示不限，后续可在控制台调整）

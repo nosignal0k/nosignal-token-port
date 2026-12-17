@@ -31,7 +31,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags "-X main.Version=...".
-var Version = "0.2.0-phase2"
+var Version = "0.3.0-phase3"
 
 func main() {
 	args := os.Args[1:]
