@@ -38,6 +38,7 @@ type ServerConfig struct {
 	AdminTokenEnv        string  `yaml:"admin_token_env"`
 	MasterKeyEnv         string  `yaml:"master_key_env"`
 	DBPath               string  `yaml:"db_path"`
+	LogDir               string  `yaml:"log_dir"`
 	Timezone             string  `yaml:"timezone"`
 	LogLevel             string  `yaml:"log_level"`
 	LogFormat            string  `yaml:"log_format"`
@@ -262,6 +263,9 @@ func (c *Config) applyDefaults() {
 func (c *Config) expandEnvFields() error {
 	var err error
 	if c.Server.DBPath, err = expandEnvStrict("server.db_path", c.Server.DBPath); err != nil {
+		return err
+	}
+	if c.Server.LogDir, err = expandEnvStrict("server.log_dir", c.Server.LogDir); err != nil {
 		return err
 	}
 	for i := range c.AccessKeys {

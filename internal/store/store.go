@@ -289,6 +289,160 @@ type KeyUsageTotals struct {
 	CostNanoUSD      int64 `json:"cost_nano_usd"`
 }
 
+// ArchiveSettings is the safe API/UI view of cold archiving settings (never exposes S3 secret).
+type ArchiveSettings struct {
+	Enabled            bool   `json:"enabled"`
+	RetentionDays      int    `json:"retention_days"`
+	ScheduleTime       string `json:"schedule_time"`
+	ArchiveLogsEnabled bool   `json:"archive_logs_enabled"`
+	TargetType         string `json:"target_type"`
+	LocalDir           string `json:"local_dir"`
+	S3Endpoint         string `json:"s3_endpoint"`
+	S3Region           string `json:"s3_region"`
+	S3Bucket           string `json:"s3_bucket"`
+	S3Prefix           string `json:"s3_prefix"`
+	S3AccessKeyID      string `json:"s3_access_key_id"`
+	HasS3Secret        bool   `json:"has_s3_secret"`
+	S3ForcePathStyle   bool   `json:"s3_force_path_style"`
+	UpdatedAt          string `json:"updated_at"`
+}
+
+// ArchiveSettingsWithSecret includes decrypted S3 secret for runtime archiver execution.
+type ArchiveSettingsWithSecret struct {
+	ArchiveSettings
+	S3SecretAccessKey string
+}
+
+// UpdateArchiveSettingsInput carries editable cold archive settings.
+// Leaving S3SecretAccessKey empty preserves any existing encrypted secret in SQLite.
+type UpdateArchiveSettingsInput struct {
+	Enabled            bool   `json:"enabled"`
+	RetentionDays      int    `json:"retention_days"`
+	ScheduleTime       string `json:"schedule_time"`
+	ArchiveLogsEnabled bool   `json:"archive_logs_enabled"`
+	TargetType         string `json:"target_type"`
+	LocalDir           string `json:"local_dir"`
+	S3Endpoint         string `json:"s3_endpoint"`
+	S3Region           string `json:"s3_region"`
+	S3Bucket           string `json:"s3_bucket"`
+	S3Prefix           string `json:"s3_prefix"`
+	S3AccessKeyID      string `json:"s3_access_key_id"`
+	S3SecretAccessKey  string `json:"s3_secret_access_key"`
+	ClearS3Secret      bool   `json:"clear_s3_secret"`
+	S3ForcePathStyle   bool   `json:"s3_force_path_style"`
+}
+
+// ArchiveRunRecord records one cold archive execution and its verification digest.
+type ArchiveRunRecord struct {
+	ID              int64  `json:"id"`
+	TriggerMode     string `json:"trigger_mode"`
+	Scope           string `json:"scope"`
+	TargetType      string `json:"target_type"`
+	Status          string `json:"status"`
+	TargetDay       string `json:"target_day"`
+	RowsArchived    int64  `json:"rows_archived"`
+	RowsDeleted     int64  `json:"rows_deleted"`
+	FilesArchived   int64  `json:"files_archived"`
+	RawBytes        int64  `json:"raw_bytes"`
+	CompressedBytes int64  `json:"compressed_bytes"`
+	SHA256          string `json:"sha256"`
+	ArtifactPath    string `json:"artifact_path"`
+	ErrorMessage    string `json:"error_message,omitempty"`
+	StartedAt       string `json:"started_at"`
+	FinishedAt      string `json:"finished_at,omitempty"`
+	DurationMs      int64  `json:"duration_ms"`
+}
+
+// UsageHotStats summarizes hot usage_logs table state and cumulative archive totals.
+type UsageHotStats struct {
+	TotalRows            int64  `json:"total_rows"`
+	EligibleRows         int64  `json:"eligible_rows"`
+	OldestCreatedAt      string `json:"oldest_created_at,omitempty"`
+	TotalArchivedRows    int64  `json:"total_archived_rows"`
+	TotalRawBytes        int64  `json:"total_raw_bytes"`
+	TotalCompressedBytes int64  `json:"total_compressed_bytes"`
+	TotalCompletedRuns   int64  `json:"total_completed_runs"`
+	LastRunAt            string `json:"last_run_at,omitempty"`
+}
+
+// AlertChannelSecretConfig is the sensitive configuration encrypted as JSON inside alert_channels.
+type AlertChannelSecretConfig struct {
+	// Telegram fields.
+	BotToken   string `json:"bot_token,omitempty"`
+	ChatID     string `json:"chat_id,omitempty"`
+	APIBaseURL string `json:"api_base_url,omitempty"`
+	// Generic Webhook fields.
+	URL           string            `json:"url,omitempty"`
+	SigningSecret string            `json:"signing_secret,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	// Shared optional proxy.
+	ProxyURL string `json:"proxy_url,omitempty"`
+}
+
+// AlertChannelRecord is the safe API/UI view of an alert channel (never exposes secrets).
+type AlertChannelRecord struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Type          string   `json:"type"`
+	Enabled       bool     `json:"enabled"`
+	Events        []string `json:"events"`
+	CooldownSec   int      `json:"cooldown_sec"`
+	ConfigSummary string   `json:"config_summary"`
+	HasSecret     bool     `json:"has_secret"`
+	UpdatedAt     string   `json:"updated_at"`
+}
+
+// AlertChannelWithSecret carries decrypted channel configuration for runtime alert dispatch.
+type AlertChannelWithSecret struct {
+	AlertChannelRecord
+	Config AlertChannelSecretConfig
+}
+
+// CreateAlertChannelInput carries fields for creating an alert channel.
+type CreateAlertChannelInput struct {
+	ID          string                   `json:"id"`
+	Name        string                   `json:"name"`
+	Type        string                   `json:"type"`
+	Enabled     *bool                    `json:"enabled"`
+	Events      []string                 `json:"events"`
+	CooldownSec int                      `json:"cooldown_sec"`
+	Config      AlertChannelSecretConfig `json:"config"`
+}
+
+// UpdateAlertChannelInput carries editable fields for an existing alert channel.
+// Empty sensitive fields inside Config preserve the stored encrypted values.
+type UpdateAlertChannelInput struct {
+	Name        string                   `json:"name"`
+	Enabled     *bool                    `json:"enabled"`
+	Events      []string                 `json:"events"`
+	CooldownSec int                      `json:"cooldown_sec"`
+	Config      AlertChannelSecretConfig `json:"config"`
+}
+
+// AlertDeliveryRecord records one outbound alert delivery attempt.
+type AlertDeliveryRecord struct {
+	ID           int64  `json:"id"`
+	ChannelID    string `json:"channel_id"`
+	ChannelName  string `json:"channel_name"`
+	ChannelType  string `json:"channel_type"`
+	EventType    string `json:"event_type"`
+	Severity     string `json:"severity"`
+	DedupKey     string `json:"dedup_key"`
+	Title        string `json:"title"`
+	Status       string `json:"status"`
+	HTTPStatus   int    `json:"http_status"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	IsTest       bool   `json:"is_test"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// AlertDeliveryFilter filters queries against alert_deliveries.
+type AlertDeliveryFilter struct {
+	Limit     int
+	ChannelID string
+	Status    string
+}
+
 // Store is the thin persistence abstraction (pure-Go SQLite WAL is the sole business source of truth).
 type Store interface {
 	Close() error
@@ -333,4 +487,26 @@ type Store interface {
 	GetAccessKeyStats(ctx context.Context, today string, monthPrefix string) (todayStats map[string]KeyUsageTotals, monthStats map[string]KeyUsageTotals, err error)
 	GetBudgetHydration(ctx context.Context, today string, monthPrefix string) (globalTodayNano int64, keyTodayNano map[string]int64, keyMonthNano map[string]int64, err error)
 	UpdateCredentialHealth(ctx context.Context, credID, healthState string, cooldownUntil *time.Time) error
+
+	// Phase 3: Cold archive settings, export/purge, vacuum, and run audit log.
+	GetArchiveSettings(ctx context.Context, keys *security.MasterKeys) (*ArchiveSettingsWithSecret, error)
+	UpdateArchiveSettings(ctx context.Context, input UpdateArchiveSettingsInput, keys *security.MasterKeys) (*ArchiveSettings, error)
+	GetUsageHotStats(ctx context.Context, cutoffBound string) (UsageHotStats, error)
+	GetOldestUsageLogCreatedAt(ctx context.Context, beforeBound string) (string, error)
+	FetchUsageLogsForArchiveBatch(ctx context.Context, afterID int64, startBound, endBound string, limit int) ([]UsageLogRow, error)
+	DeleteUsageLogsBatch(ctx context.Context, maxID int64, startBound, endBound string, limit int) (int64, error)
+	IncrementalVacuumAndCheckpoint(ctx context.Context, pages int) error
+	CreateArchiveRun(ctx context.Context, run ArchiveRunRecord) (int64, error)
+	UpdateArchiveRun(ctx context.Context, run ArchiveRunRecord) error
+	ListArchiveRuns(ctx context.Context, limit int) ([]ArchiveRunRecord, error)
+
+	// Phase 3: Proactive alert channels & delivery history.
+	ListAlertChannels(ctx context.Context) ([]AlertChannelRecord, error)
+	LoadAlertChannelsWithSecrets(ctx context.Context, keys *security.MasterKeys) ([]AlertChannelWithSecret, error)
+	GetAlertChannelWithSecret(ctx context.Context, id string, keys *security.MasterKeys) (*AlertChannelWithSecret, error)
+	CreateAlertChannel(ctx context.Context, input CreateAlertChannelInput, keys *security.MasterKeys) (*AlertChannelRecord, error)
+	UpdateAlertChannel(ctx context.Context, id string, input UpdateAlertChannelInput, keys *security.MasterKeys) (*AlertChannelRecord, error)
+	DeleteAlertChannel(ctx context.Context, id string) error
+	InsertAlertDelivery(ctx context.Context, rec AlertDeliveryRecord) error
+	ListAlertDeliveries(ctx context.Context, filter AlertDeliveryFilter) ([]AlertDeliveryRecord, error)
 }
