@@ -20,12 +20,14 @@ import (
 	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
 	"github.com/nosignal0k/nosignal-token-port/internal/admin"
 	"github.com/nosignal0k/nosignal-token-port/internal/admin/webui"
+	"github.com/nosignal0k/nosignal-token-port/internal/alerting"
 	"github.com/nosignal0k/nosignal-token-port/internal/config"
 	"github.com/nosignal0k/nosignal-token-port/internal/core"
 	"github.com/nosignal0k/nosignal-token-port/internal/logging"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
+	"github.com/nosignal0k/nosignal-token-port/pkg/spi"
 )
 
 // Version is overridden at build time via -ldflags "-X main.Version=...".
@@ -127,19 +129,41 @@ func runServe(args []string) error {
 		logger.Info("seeded empty sqlite database from config.yaml")
 	}
 
-	reg := core.NewRegistry()
-	ext := RegisterBuiltinExtensions(reg, st, cfg.Location, logger)
-	sqliteSink := ext.SQLiteSink
-
-	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
-	budget := accounting.NewBudgetTracker(cfg.Location, logger)
-	if err := budget.Hydrate(context.Background(), st); err != nil {
-		return fmt.Errorf("hydrate budget tracker: %w", err)
-	}
-
 	snaps := core.NewSnapshotManager()
 	if _, err := snaps.BuildAndStoreFromStore(context.Background(), cfg, masterKeys, st); err != nil {
 		return fmt.Errorf("build initial runtime snapshot from sqlite: %w", err)
+	}
+
+	getSSRF := func() security.SSRFConfig {
+		cur := snaps.Load()
+		if cur != nil && cur.Config != nil {
+			return security.SSRFConfig{
+				AllowPrivateUpstreams: cur.Config.Security.AllowPrivateUpstreams,
+				AllowedPrivateCIDRs:   cur.Config.Security.AllowedPrivateCIDRs,
+			}
+		}
+		return security.SSRFConfig{}
+	}
+
+	alertDisp := alerting.NewDispatcher(alerting.Options{
+		Store:  st,
+		Keys:   masterKeys,
+		Logger: logger,
+	})
+
+	reg := core.NewRegistry()
+	ext := RegisterBuiltinExtensions(reg, st, cfg.Location, logger, alertDisp, getSSRF)
+	sqliteSink := ext.SQLiteSink
+
+	if err := alertDisp.ReloadChannels(context.Background()); err != nil {
+		logger.Warn("failed to load initial alert channels", "err", err)
+	}
+
+	bus := accounting.NewBus(accounting.DefaultBusBuffer, reg.UsageSinks(), logger)
+	budget := accounting.NewBudgetTracker(cfg.Location, logger)
+	budget.SetAlertEmitter(alertDisp)
+	if err := budget.Hydrate(context.Background(), st); err != nil {
+		return fmt.Errorf("hydrate budget tracker: %w", err)
 	}
 
 	arch := archiver.New(archiver.Options{
@@ -154,20 +178,33 @@ func runServe(args []string) error {
 			}
 			return ""
 		},
+		OnFailure: func(_ context.Context, run store.ArchiveRunRecord, cause error) {
+			errMsg := run.ErrorMessage
+			if errMsg == "" && cause != nil {
+				errMsg = security.RedactSecrets(cause.Error())
+			}
+			alertDisp.Emit(spi.AlertEvent{
+				Type:     spi.AlertArchiveFailed,
+				Severity: spi.AlertSeverityCritical,
+				DedupKey: fmt.Sprintf("archive_failed:%s:%s", run.Scope, run.TargetDay),
+				Title:    "Cold Archive Failed",
+				Message:  fmt.Sprintf("Cold archive (%s -> %s, day=%s) failed: %s", run.Scope, run.TargetType, run.TargetDay, errMsg),
+				Metadata: map[string]any{
+					"scope":       run.Scope,
+					"target_type": run.TargetType,
+					"target_day":  run.TargetDay,
+					"trigger":     run.TriggerMode,
+					"error":       errMsg,
+				},
+			})
+		},
 		HTTPClientFactory: func() *http.Client {
 			cur := snaps.Load()
-			var ssrfCfg security.SSRFConfig
 			dialSec := 10
-			if cur != nil && cur.Config != nil {
-				ssrfCfg = security.SSRFConfig{
-					AllowPrivateUpstreams: cur.Config.Security.AllowPrivateUpstreams,
-					AllowedPrivateCIDRs:   cur.Config.Security.AllowedPrivateCIDRs,
-				}
-				if cur.Config.Timeouts.UpstreamDialSec > 0 {
-					dialSec = cur.Config.Timeouts.UpstreamDialSec
-				}
+			if cur != nil && cur.Config != nil && cur.Config.Timeouts.UpstreamDialSec > 0 {
+				dialSec = cur.Config.Timeouts.UpstreamDialSec
 			}
-			dialer, derr := security.NewSafeDialer(ssrfCfg, time.Duration(dialSec)*time.Second)
+			dialer, derr := security.NewSafeDialer(getSSRF(), time.Duration(dialSec)*time.Second)
 			if derr != nil {
 				dialer = security.NewProxyDialer(time.Duration(dialSec) * time.Second)
 			}
@@ -218,6 +255,8 @@ func runServe(args []string) error {
 		sqliteSink.SetLocation(newCfg.Location)
 		budget.SetLocation(newCfg.Location)
 		arch.SetLocation(newCfg.Location)
+		ext.TelegramAlert.SetLocation(newCfg.Location)
+		ext.GenericAlert.SetLocation(newCfg.Location)
 		return snap.Version, nil
 	}
 
@@ -230,6 +269,7 @@ func runServe(args []string) error {
 		AuthLimiter: authLimiter,
 		Budget:      budget,
 		Bus:         bus,
+		Alerts:      alertDisp,
 		Store:       st,
 		Logger:      logger,
 	})
@@ -269,6 +309,7 @@ func runServe(args []string) error {
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	watcher.Start(rootCtx)
+	alertDisp.Start(rootCtx)
 	arch.Start(rootCtx)
 
 	errCh := make(chan error, 2)
@@ -310,6 +351,9 @@ func runServe(args []string) error {
 	}
 	if err := arch.Close(shutCtx); err != nil {
 		logger.Error("archiver shutdown error", "err", err)
+	}
+	if err := alertDisp.Close(shutCtx); err != nil {
+		logger.Error("alert dispatcher shutdown error", "err", err)
 	}
 	return runErr
 }
