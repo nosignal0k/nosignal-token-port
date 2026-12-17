@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,11 +16,13 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/nosignal0k/nosignal-token-port/extensions/archiver"
 	"github.com/nosignal0k/nosignal-token-port/internal/accounting"
 	"github.com/nosignal0k/nosignal-token-port/internal/admin"
 	"github.com/nosignal0k/nosignal-token-port/internal/admin/webui"
 	"github.com/nosignal0k/nosignal-token-port/internal/config"
 	"github.com/nosignal0k/nosignal-token-port/internal/core"
+	"github.com/nosignal0k/nosignal-token-port/internal/logging"
 	"github.com/nosignal0k/nosignal-token-port/internal/resilience"
 	"github.com/nosignal0k/nosignal-token-port/internal/security"
 	"github.com/nosignal0k/nosignal-token-port/internal/store"
@@ -80,7 +83,21 @@ func runServe(args []string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 
-	logger := newLogger(cfg.Server.LogLevel, cfg.Server.LogFormat)
+	var (
+		logOut io.Writer = os.Stdout
+		rotLog *logging.RotatingWriter
+	)
+	if strings.TrimSpace(cfg.Server.LogDir) != "" {
+		rw, rerr := logging.NewRotatingWriter(cfg.Server.LogDir, cfg.Location, logging.DefaultMaxFileBytes)
+		if rerr != nil {
+			return fmt.Errorf("init rotating operational log: %w", rerr)
+		}
+		rotLog = rw
+		defer func() { _ = rotLog.Close() }()
+		logOut = io.MultiWriter(os.Stdout, rotLog)
+	}
+
+	logger := newLogger(cfg.Server.LogLevel, cfg.Server.LogFormat, logOut)
 	slog.SetDefault(logger)
 
 	masterKeys, err := cfg.ResolveMasterKeys()
@@ -125,6 +142,49 @@ func runServe(args []string) error {
 		return fmt.Errorf("build initial runtime snapshot from sqlite: %w", err)
 	}
 
+	arch := archiver.New(archiver.Options{
+		Store:    st,
+		Keys:     masterKeys,
+		Location: cfg.Location,
+		Logger:   logger,
+		LogDir:   cfg.Server.LogDir,
+		ActiveLogPath: func() string {
+			if rotLog != nil {
+				return rotLog.ActiveFilePath()
+			}
+			return ""
+		},
+		HTTPClientFactory: func() *http.Client {
+			cur := snaps.Load()
+			var ssrfCfg security.SSRFConfig
+			dialSec := 10
+			if cur != nil && cur.Config != nil {
+				ssrfCfg = security.SSRFConfig{
+					AllowPrivateUpstreams: cur.Config.Security.AllowPrivateUpstreams,
+					AllowedPrivateCIDRs:   cur.Config.Security.AllowedPrivateCIDRs,
+				}
+				if cur.Config.Timeouts.UpstreamDialSec > 0 {
+					dialSec = cur.Config.Timeouts.UpstreamDialSec
+				}
+			}
+			dialer, derr := security.NewSafeDialer(ssrfCfg, time.Duration(dialSec)*time.Second)
+			if derr != nil {
+				dialer = security.NewProxyDialer(time.Duration(dialSec) * time.Second)
+			}
+			return &http.Client{
+				Timeout: 5 * time.Minute,
+				Transport: &http.Transport{
+					DialContext:           dialer.DialContext,
+					ResponseHeaderTimeout: 60 * time.Second,
+					IdleConnTimeout:       60 * time.Second,
+				},
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		},
+	})
+
 	tracker := resilience.NewTracker(resilience.Config{
 		ChannelBreakerThreshold: cfg.Resilience.ChannelBreakerThreshold,
 		ChannelBreakerOpen:      time.Duration(cfg.Resilience.ChannelBreakerOpenSec) * time.Second,
@@ -157,6 +217,7 @@ func runServe(args []string) error {
 		})
 		sqliteSink.SetLocation(newCfg.Location)
 		budget.SetLocation(newCfg.Location)
+		arch.SetLocation(newCfg.Location)
 		return snap.Version, nil
 	}
 
@@ -208,6 +269,7 @@ func runServe(args []string) error {
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	watcher.Start(rootCtx)
+	arch.Start(rootCtx)
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -246,10 +308,16 @@ func runServe(args []string) error {
 	if err := bus.Close(shutCtx); err != nil {
 		logger.Error("accounting bus flush error", "err", err)
 	}
+	if err := arch.Close(shutCtx); err != nil {
+		logger.Error("archiver shutdown error", "err", err)
+	}
 	return runErr
 }
 
-func newLogger(levelStr, formatStr string) *slog.Logger {
+func newLogger(levelStr, formatStr string, out io.Writer) *slog.Logger {
+	if out == nil {
+		out = os.Stdout
+	}
 	var lvl slog.Level
 	switch strings.ToLower(strings.TrimSpace(levelStr)) {
 	case "debug":
@@ -263,7 +331,7 @@ func newLogger(levelStr, formatStr string) *slog.Logger {
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
 	if strings.EqualFold(strings.TrimSpace(formatStr), "text") {
-		return slog.New(slog.NewTextHandler(os.Stdout, opts))
+		return slog.New(slog.NewTextHandler(out, opts))
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	return slog.New(slog.NewJSONHandler(out, opts))
 }
