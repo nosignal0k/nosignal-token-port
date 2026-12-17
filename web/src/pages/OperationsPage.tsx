@@ -51,7 +51,7 @@ export function OperationsPage({
   // Archive state.
   const [archStatus, setArchStatus] = useState<ArchiveStatusResponse | null>(null);
   const [runs, setRuns] = useState<ArchiveRunItem[]>([]);
-  const [fEnabled, setFEnabled] = useState(false);
+  const [togglingSchedule, setTogglingSchedule] = useState(false);
   const [fRetention, setFRetention] = useState("30");
   const [fSchedule, setFSchedule] = useState("03:30");
   const [fArchLogs, setFArchLogs] = useState(true);
@@ -96,12 +96,7 @@ export function OperationsPage({
   const [cProxy, setCProxy] = useState("");
   const [savingCh, setSavingCh] = useState(false);
 
-  const loadArchive = useCallback(async () => {
-    const [st, runList] = await Promise.all([api.archiveStatus(), api.archiveListRuns(50)]);
-    setArchStatus(st);
-    setRuns(runList.data || []);
-    const s = st.settings;
-    setFEnabled(s.enabled);
+  const hydrateArchiveForm = useCallback((s: ArchiveStatusResponse["settings"]) => {
     setFRetention(String(s.retention_days || 30));
     setFSchedule(s.schedule_time || "03:30");
     setFArchLogs(s.archive_logs_enabled);
@@ -115,6 +110,13 @@ export function OperationsPage({
     setFS3SK("");
     setFS3PathStyle(s.s3_force_path_style);
   }, []);
+
+  const loadArchive = useCallback(async () => {
+    const [st, runList] = await Promise.all([api.archiveStatus(), api.archiveListRuns(50)]);
+    setArchStatus(st);
+    setRuns(runList.data || []);
+    hydrateArchiveForm(st.settings);
+  }, [hydrateArchiveForm]);
 
   const loadAlerts = useCallback(async () => {
     const [chRes, delRes] = await Promise.all([
@@ -142,11 +144,54 @@ export function OperationsPage({
     loadAll();
   }, [loadAll]);
 
+  // Independent instant toggle on the top KPI card: only flips enabled using persisted settings,
+  // never submits unsaved draft edits from the policy form below.
+  async function handleToggleSchedule(next: boolean) {
+    if (!archStatus || togglingSchedule) return;
+    const saved = archStatus.settings;
+    setTogglingSchedule(true);
+    setArchStatus((prev) => (prev ? { ...prev, settings: { ...prev.settings, enabled: next } } : prev));
+    try {
+      const res = await api.archiveUpdateConfig({
+        enabled: next,
+        retention_days: saved.retention_days || 30,
+        schedule_time: saved.schedule_time || "03:30",
+        archive_logs_enabled: saved.archive_logs_enabled,
+        target_type: saved.target_type,
+        local_dir: saved.local_dir || "./data/archive",
+        s3_endpoint: saved.s3_endpoint,
+        s3_region: saved.s3_region || "auto",
+        s3_bucket: saved.s3_bucket,
+        s3_prefix: saved.s3_prefix,
+        s3_access_key_id: saved.s3_access_key_id,
+        s3_secret_access_key: "",
+        s3_force_path_style: saved.s3_force_path_style,
+      });
+      setArchStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: res.settings,
+              next_scheduled_run: res.next_scheduled_run,
+            }
+          : prev
+      );
+      onNotify(next ? dict.ops.toastScheduleOn : dict.ops.toastScheduleOff);
+    } catch (err) {
+      setArchStatus((prev) => (prev ? { ...prev, settings: { ...prev.settings, enabled: saved.enabled } } : prev));
+      if (err instanceof UnauthorizedError) onUnauthorized();
+      else onNotify(dict.toast.errPrefix + (err as Error).message);
+    } finally {
+      setTogglingSchedule(false);
+    }
+  }
+
+  // Explicit form submission for all policy fields inside the lower card.
   async function handleSaveArchive() {
     setSavingArch(true);
     try {
       await api.archiveUpdateConfig({
-        enabled: fEnabled,
+        enabled: Boolean(archStatus?.settings.enabled),
         retention_days: Math.max(1, parseInt(fRetention, 10) || 30),
         schedule_time: fSchedule.trim() || "03:30",
         archive_logs_enabled: fArchLogs,
@@ -351,6 +396,22 @@ export function OperationsPage({
   const o = dict.ops;
   const nav = dict.nav.ops;
   const hot = archStatus?.hot_stats;
+  const savedArch = archStatus?.settings;
+  const archiveDirty = Boolean(
+    savedArch &&
+      (String(savedArch.retention_days || 30) !== fRetention.trim() ||
+        (savedArch.schedule_time || "03:30") !== fSchedule.trim() ||
+        savedArch.archive_logs_enabled !== fArchLogs ||
+        (savedArch.target_type === "s3" ? "s3" : "local") !== fTargetType ||
+        (savedArch.local_dir || "./data/archive") !== fLocalDir.trim() ||
+        (savedArch.s3_endpoint || "") !== fS3Endpoint.trim() ||
+        (savedArch.s3_region || "auto") !== fS3Region.trim() ||
+        (savedArch.s3_bucket || "") !== fS3Bucket.trim() ||
+        (savedArch.s3_prefix || "nosignal-token-port") !== fS3Prefix.trim() ||
+        (savedArch.s3_access_key_id || "") !== fS3AK.trim() ||
+        fS3SK.trim() !== "" ||
+        savedArch.s3_force_path_style !== fS3PathStyle)
+  );
   const ratio =
     hot && hot.total_raw_bytes > 0 && hot.total_compressed_bytes > 0
       ? `${(hot.total_raw_bytes / hot.total_compressed_bytes).toFixed(1)}x`
@@ -403,21 +464,14 @@ export function OperationsPage({
           <h1 className="page-title">{nav.title}</h1>
           <p className="page-subtitle">{nav.sub}</p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <SegmentedControl<OpsTab>
-            value={subTab}
-            onChange={setSubTab}
-            options={[
-              { value: "archive", label: o.tabArchive },
-              { value: "alerts", label: o.tabAlerts },
-            ]}
-          />
-          {subTab === "alerts" && (
-            <button type="button" className="btn-apple" onClick={openAddChannel}>
-              + {o.addChannelBtn}
-            </button>
-          )}
-        </div>
+        <SegmentedControl<OpsTab>
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            { value: "archive", label: o.tabArchive },
+            { value: "alerts", label: o.tabAlerts },
+          ]}
+        />
       </div>
 
       {subTab === "archive" ? (
@@ -443,18 +497,20 @@ export function OperationsPage({
             <div className="kpi-card">
               <div>
                 <div className="kpi-label">{o.scheduleCard}</div>
-                <div className="kpi-value" style={{ fontSize: 30 }}>
-                  {archStatus?.running
-                    ? o.runningNow
-                    : archStatus?.settings.enabled
-                      ? o.scheduleOn
-                      : o.scheduleOff}
+                <div className="kpi-switch-slot">
+                  <ToggleSwitch
+                    checked={Boolean(archStatus?.settings.enabled)}
+                    onChange={handleToggleSchedule}
+                    ariaLabel={o.enableLabel}
+                  />
+                  {archStatus?.running && <span className="tag blue">{o.runningNow}</span>}
                 </div>
               </div>
               <div className="kpi-foot num">
                 <span>
-                  {o.nextRunPrefix}
-                  {archStatus?.next_scheduled_run ? shortTime(archStatus.next_scheduled_run) : "—"}
+                  {archStatus?.settings.enabled
+                    ? `${o.nextRunPrefix}${archStatus.next_scheduled_run ? shortTime(archStatus.next_scheduled_run) : "—"}`
+                    : o.schedulePausedHint}
                 </span>
                 <span className="tag subtle">{archStatus?.settings.target_type === "s3" ? "S3" : "Local"}</span>
               </div>
@@ -486,10 +542,21 @@ export function OperationsPage({
                 <h2 className="section-title">{o.cfgTitle}</h2>
                 <p className="section-desc">{o.cfgDesc}</p>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <span style={{ fontSize: 13.5, color: "var(--ink-secondary)" }}>{o.enableLabel}</span>
-                <ToggleSwitch checked={fEnabled} onChange={setFEnabled} ariaLabel={o.enableLabel} />
-              </div>
+              {archiveDirty && (
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <span className="unsaved-hint">
+                    <span className="status-dot warn" />
+                    {o.unsavedChanges}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => savedArch && hydrateArchiveForm(savedArch)}
+                  >
+                    {o.resetDraft}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="form-grid" style={{ marginBottom: 18 }}>
@@ -627,7 +694,12 @@ export function OperationsPage({
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                <button type="button" className="btn-apple" disabled={savingArch} onClick={handleSaveArchive}>
+                <button
+                  type="button"
+                  className="btn-apple"
+                  disabled={savingArch || !archiveDirty}
+                  onClick={handleSaveArchive}
+                >
                   {o.btnSaveCfg}
                 </button>
                 {fTargetType === "s3" && (
@@ -716,11 +788,11 @@ export function OperationsPage({
       ) : (
         <>
           <section className="card">
-            <div className="section-head">
-              <div>
-                <h2 className="section-title">{o.alertsTitle}</h2>
-                <p className="section-desc">{o.alertsDesc}</p>
-              </div>
+            <div className="section-head" style={{ alignItems: "center" }}>
+              <h2 className="section-title">{o.alertsTitle}</h2>
+              <button type="button" className="btn-apple" onClick={openAddChannel}>
+                + {o.addChannelBtn}
+              </button>
             </div>
 
             {channels.length === 0 ? (

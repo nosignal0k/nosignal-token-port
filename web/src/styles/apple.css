@@ -272,6 +272,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   color: #FFFFFF;
 }
 .btn-apple:hover:not(:disabled) { background: var(--blue-hover); }
+.btn-apple:disabled {
+  background: rgba(0, 0, 0, 0.08);
+  color: var(--ink-tertiary);
+  opacity: 1;
+}
 
 .btn-soft {
   display: inline-flex;
@@ -428,6 +433,28 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .kpi-value.savings { color: var(--green); }
+
+.kpi-switch-slot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 41px;
+  margin-top: 6px;
+}
+
+.kpi-switch-slot .ios-switch {
+  transform: scale(1.22);
+  transform-origin: left center;
+}
+
+.unsaved-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--orange);
+  font-weight: 500;
+}
 
 .kpi-foot {
   font-size: 13px;
